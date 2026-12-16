@@ -1,0 +1,30 @@
+{
+  "name": "dsh-chat-all",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "七个 chat 插件的聚合 bundle：一条依赖挂上 DeepSeek / 豆包 / ima / MiniMax / 千问 / Qwen4-Max / Step，每个子插件仍可单独开关，也可脱离本包单独安装。",
+  "main": "lib/index.js",
+  "exports": {
+    ".": "./lib/index.js",
+    "./package.json": "./package.json"
+  },
+  "files": [
+    "lib",
+    "cordis.patch.yml"
+  ],
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    }
+  },
+  "dependencies": {
+    "dsh-deepseek-chat": "workspace:*",
+    "dsh-doubao-chat": "workspace:*",
+    "dsh-ima-chat": "workspace:*",
+    "dsh-minimax-chat": "workspace:*",
+    "dsh-qwen-ai-chat": "workspace:*",
+    "dsh-qwen-chat": "workspace:*",
+    "dsh-stepfun-chat": "workspace:*"
+  }
+}

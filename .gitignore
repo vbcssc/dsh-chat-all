@@ -1,0 +1,8 @@
+node_modules/
+*.log
+.DS_Store
+Thumbs.db
+
+# 生成产物里只有 cordis.patch.yml 要提交；其余都是临时物
+packages/*/node_modules/
+pnpm-lock.yaml.bak

@@ -1,0 +1,47 @@
+lockfileVersion: '9.0'
+
+settings:
+  autoInstallPeers: true
+  excludeLinksFromLockfile: false
+
+importers:
+
+  .: {}
+
+  packages/dsh-chat-all:
+    dependencies:
+      dsh-deepseek-chat:
+        specifier: workspace:*
+        version: link:../dsh-deepseek-chat
+      dsh-doubao-chat:
+        specifier: workspace:*
+        version: link:../dsh-doubao-chat
+      dsh-ima-chat:
+        specifier: workspace:*
+        version: link:../dsh-ima-chat
+      dsh-minimax-chat:
+        specifier: workspace:*
+        version: link:../dsh-minimax-chat
+      dsh-qwen-ai-chat:
+        specifier: workspace:*
+        version: link:../dsh-qwen-ai-chat
+      dsh-qwen-chat:
+        specifier: workspace:*
+        version: link:../dsh-qwen-chat
+      dsh-stepfun-chat:
+        specifier: workspace:*
+        version: link:../dsh-stepfun-chat
+
+  packages/dsh-deepseek-chat: {}
+
+  packages/dsh-doubao-chat: {}
+
+  packages/dsh-ima-chat: {}
+
+  packages/dsh-minimax-chat: {}
+
+  packages/dsh-qwen-ai-chat: {}
+
+  packages/dsh-qwen-chat: {}
+
+  packages/dsh-stepfun-chat: {}

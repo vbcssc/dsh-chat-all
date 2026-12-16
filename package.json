@@ -1,0 +1,16 @@
+{
+  "name": "dsh-chat-all-repo",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "七个 chat 插件的 monorepo：packages/ 下是各子插件与聚合壳 dsh-chat-all，extras/ 下是桌面快捷方式迁移包。",
+  "scripts": {
+    "aggregate": "node scripts/aggregate.mjs",
+    "aggregate:check": "node scripts/aggregate.mjs --check",
+    "test": "pnpm -r --if-present test",
+    "check": "pnpm run aggregate:check && pnpm run test"
+  },
+  "engines": {
+    "node": ">=22"
+  }
+}

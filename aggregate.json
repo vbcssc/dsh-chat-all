@@ -1,0 +1,202 @@
+{
+  "$comment": "dsh-chat-all 子插件清单 —— 唯一事实源。改这里，然后跑 `pnpm run aggregate` 重新生成 packages/dsh-chat-all/cordis.patch.yml 和每个子包自己的 cordis.patch.yml（子包那份用于单独安装）。`pnpm run aggregate:check` 校验产物是否与清单一致。",
+  "shell": {
+    "name": "dsh-chat-all",
+    "idPrefix": "chat-"
+  },
+  "rows": [
+    {
+      "id": "chat-deepseek",
+      "package": "dsh-deepseek-chat",
+      "enabledInBundle": false,
+      "note": "DeepSeek 网页版（chat.deepseek.com），端口 9337",
+      "config": {
+        "enabled": true,
+        "cdpPort": 9337,
+        "chromeExe": "C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe",
+        "profileDir": "",
+        "homeUrl": "https://chat.deepseek.com/",
+        "timeoutMs": 180000,
+        "autoLaunch": true,
+        "appMode": true,
+        "autoThinking": true,
+        "autoSearch": false
+      },
+      "fieldNotes": {
+        "cdpPort": "专用 CDP 端口。和千问（9333）、MiniMax（9335）、Qwen4-Max 平台（9336）错开。",
+        "chromeExe": "Chrome 主程序",
+        "profileDir": "专用配置目录。空串 = %LOCALAPPDATA%\\dsh\\chrome-profile-deepseek。和桌面快捷方式「DeepSeek Chat」共用，双击打开的窗口插件能直接接管。",
+        "homeUrl": "站点地址；每次提问都会导航到这里，等于开一个新对话",
+        "timeoutMs": "一次提问的等待上限（毫秒）",
+        "autoLaunch": "CDP 不通时是否自动拉起专用 Chrome",
+        "appMode": "用 --app=<homeUrl> 起成独立应用窗口（无地址栏、无标签页）",
+        "autoThinking": "发送前点亮「深度思考」。读代码要它先想清楚，默认开。",
+        "autoSearch": "发送前点亮「联网搜索」。默认关：读本地代码用不上，开着还会变慢。"
+      }
+    },
+    {
+      "id": "chat-doubao",
+      "package": "dsh-doubao-chat",
+      "note": "豆包桌面客户端（Electron，端口 9225），出图与中文写作",
+      "config": {
+        "enabled": true,
+        "cdpPort": 9225,
+        "appExe": "E:\\software\\Doubao\\app\\Doubao.exe",
+        "timeoutMs": 180000,
+        "newChatPerTask": true,
+        "allowWorkMode": false,
+        "reuseSession": true,
+        "outSubdir": "doubao-images",
+        "formatHint": "【输出格式】请把整个回答放进一个 Markdown 代码块里，外层用四个连续反引号包围（比普通代码块多一个），代码块内保持纯文本：\n- 章节标题用 ##，小节用 ###，不要用 #### 及更深的层级；\n- 段落之间空一行，列表每条占一行；\n- 需要对比的内容用 | 分隔的 Markdown 表格，表头下一行加 |---| 分隔行，每行列数一致；\n- 用到命令时，在内部正常写三个反引号的 bash 代码块（外层是四个，不会冲突）。",
+        "projectName": ""
+      },
+      "fieldNotes": {
+        "cdpPort": "豆包 Electron 的 CDP 调试端口（插件用 --remote-debugging-port 拉起豆包）",
+        "appExe": "豆包主程序路径（launcher E:\\software\\Doubao\\Doubao.exe 不传参，必须用 app 目录里的主程序）。装到别处时改成你自己的路径；改完可以用 doubao_status 里的 appExeExists 核对。",
+        "timeoutMs": "单张图 / 单次对话的等待上限（毫秒）；出图正常 20~90 秒，对话多数在 10~25 秒",
+        "newChatPerTask": "每个任务开新对话，别把用户正在聊的会话弄乱",
+        "allowWorkMode": "是否允许「工作任务」模式（本地电脑／云电脑）。默认关：那两档是 agent 模式，会把附件下载到本地 workspace、写脚本执行，读几个 40KB 的源码要几十分钟；「对话」模式直接喂附件，几十秒就完。想让豆包调外部模型（DeepSeek/GLM/Qwen/Kimi…，倍率低到 0.01x）时改成 true。",
+        "reuseSession": "复用同一个固定会话（默认 true）：所有出图都在同一个对话里，不会把列表堆满",
+        "outSubdir": "图片默认落在会话工作区的这个子目录",
+        "formatHint": "对话（doubao_chat）发给豆包前附加的格式约定（插件内部拼接，调用方看不到）。目的是让豆包输出的 Markdown 更规整：标题层级统一、表格带分隔行，拼 docx 时少踩坑。只在「有多个小节或对比内容」时约束，简单问答不受影响。不想要就设成空串：formatHint: ''",
+        "projectName": "归档用的项目名。默认空 = 不归档：出图都在一个会话里跑，对话列表不会乱，也就不需要拖进项目了。想让 DSH 的对话单独归类就填个项目名（插件会自动建），例如：projectName: 'DSH 和豆包的秘密画室'"
+      }
+    },
+    {
+      "id": "chat-ima",
+      "package": "dsh-ima-chat",
+      "note": "腾讯 ima 网页版（ima.qq.com），默认 Hy4 + 深度思考，端口 9339",
+      "config": {
+        "enabled": true,
+        "cdpPort": 9339,
+        "chromeExe": "C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe",
+        "profileDir": "",
+        "homeUrl": "https://ima.qq.com/",
+        "timeoutMs": 180000,
+        "autoLaunch": true,
+        "appMode": true,
+        "model": "Hy4",
+        "thinking": "deep"
+      },
+      "fieldNotes": {
+        "cdpPort": "专用 CDP 端口。和千问（9333）、MiniMax（9335）、Qwen4-Max 平台（9336）、DeepSeek（9337）、Step（9338）错开。",
+        "chromeExe": "Chrome 主程序",
+        "profileDir": "专用配置目录。空串 = %LOCALAPPDATA%\\dsh\\chrome-profile-ima（按机器自动推导，换电脑不用改；写死用户名会导致别的机器直接起不来）。",
+        "homeUrl": "站点地址；每次提问都会导航到这里，等于开一个新对话",
+        "timeoutMs": "一次提问的等待上限（毫秒）",
+        "autoLaunch": "CDP 不通时是否自动拉起专用 Chrome",
+        "appMode": "用 --app=<homeUrl> 起成独立应用窗口（无地址栏、无标签页）",
+        "model": "每次发送前摆正的模型。可选：Hy4 / Hy4 flash / DeepSeek-V4.1-Flash / GLM-5.3-Flash。空串 = 不动，保留页面上当前选中的那个。",
+        "thinking": "思考模式：deep（深度思考，默认）/ fast（快速）。深度模式会先想再答，读代码、做分析更准，但单次问答会慢到 30 秒以上。"
+      }
+    },
+    {
+      "id": "chat-minimax",
+      "package": "dsh-minimax-chat",
+      "enabledInBundle": false,
+      "note": "MiniMax Code（agent.minimax.cn）任务式，端口 9335",
+      "config": {
+        "enabled": true,
+        "cdpPort": 9335,
+        "chromeExe": "C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe",
+        "profileDir": "",
+        "siteUrl": "https://agent.minimax.cn/",
+        "timeoutMs": 300000,
+        "newTaskPerCall": true,
+        "formatHint": ""
+      },
+      "fieldNotes": {
+        "cdpPort": "Chrome 的 CDP 调试端口。插件用 --remote-debugging-port 拉起一个专用 Chrome。",
+        "chromeExe": "Chrome 主程序。装到别处时改成你自己的路径；用 minimax_status 的 chromeExeExists 核对。",
+        "profileDir": "专用 profile 目录，空串 = %LOCALAPPDATA%\\dsh\\chrome-profile-minimax。用独立 profile 是为了不碰用户日常浏览器（那个开着且没有调试端口）。",
+        "siteUrl": "站点地址。",
+        "timeoutMs": "单次任务的等待上限（毫秒）。MiniMax Code 是 agent，复杂任务会跑几分钟。",
+        "newTaskPerCall": "每个任务新开一个任务页，避免把用户正在跑的会话搅乱。",
+        "formatHint": "发给 MiniMax 前附加的格式约定；空串 = 不加。"
+      }
+    },
+    {
+      "id": "chat-qwen",
+      "package": "dsh-qwen-chat",
+      "note": "千问网页版（www.qianwen.com/chat），端口 9333",
+      "config": {
+        "enabled": true,
+        "cdpPort": 9333,
+        "chromeExe": "C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe",
+        "profileDir": "",
+        "homeUrl": "https://www.qianwen.com/chat",
+        "timeoutMs": 180000,
+        "autoLaunch": true,
+        "appMode": true,
+        "autoThinking": false,
+        "newChatPerTask": true,
+        "formatHint": ""
+      },
+      "fieldNotes": {
+        "cdpPort": "专用 Chrome 实例的 CDP 端口（插件启动它时用 --remote-debugging-port）",
+        "chromeExe": "Chrome 主程序；装到别处时改成自己的路径",
+        "profileDir": "专用配置目录：登录态存在这里，和日常浏览的 Chrome 完全隔离。空串 = %LOCALAPPDATA%\\dsh\\chrome-profile（按机器自动推导，换电脑不用改；写死用户名会导致别的机器直接起不来）。",
+        "homeUrl": "对话界面。⚠️ 必须用 /chat。以下两个路径都不可用：https://www.qianwen.com/ 根路径，会 302 到 workbench；https://www.qianwen.com/chat/workbench 「千问Go!」个人助理工作台。workbench 是另一个产品界面：没有「添加附件」按钮，输入框 placeholder 是「今天一起做点什么？」而不是「向千问提问」，传文件和提问都会失败。插件检测到 workbench 会自动纠回 /chat，但配对了就不用纠。",
+        "timeoutMs": "一次提问的等待上限（毫秒）。千问一般 5~40 秒，长文可能更久",
+        "autoLaunch": "CDP 不通时是否自动拉起专用 Chrome",
+        "appMode": "拉起时用 --app=<homeUrl> 起成独立应用窗口（无地址栏、无标签页），和桌面快捷方式是同一套参数。设成 false 就是普通浏览器窗口。",
+        "autoThinking": "快速模型下是否自动点亮「思考研究」。默认关：开着会先绕一大圈思考再答，简单问答要慢好几倍。需要深度推理时自己在千问窗口里点开，或设成 true。",
+        "newChatPerTask": "不指定 session 时是否强制新开会话（true = 不污染用户正在聊的会话）",
+        "formatHint": "发给千问前附加的格式约定（插件内部拼接，调用方看不到）；空串 = 不加。想让千问稳定输出 Markdown 表格/标题时可以打开下面这段"
+      }
+    },
+    {
+      "id": "chat-qwen-ai",
+      "package": "dsh-qwen-ai-chat",
+      "note": "Qwen4-Max 体验页（platform.qianwenai.com），免登录、只能同步，端口 9336",
+      "config": {
+        "enabled": true,
+        "cdpPort": 9336,
+        "chromeExe": "C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe",
+        "profileDir": "",
+        "homeUrl": "https://platform.qianwenai.com/try-ai/chat?models=qwen4-max&entry=chat&scene=chat",
+        "timeoutMs": 180000,
+        "autoLaunch": true,
+        "appMode": true,
+        "autoThinking": true
+      },
+      "fieldNotes": {
+        "cdpPort": "专用 CDP 端口。和千问网页版（9333）、MiniMax（9335）错开。",
+        "chromeExe": "Chrome 主程序；装到别处时改成自己的路径",
+        "profileDir": "专用配置目录。空串 = %LOCALAPPDATA%\\dsh\\chrome-profile-qwplatform。和桌面快捷方式 Qwen4-Max 共用同一个目录，双击打开的那个窗口插件能直接接管。",
+        "homeUrl": "体验页地址；每次提问都会导航到这里，等于开一个新对话",
+        "timeoutMs": "一次提问的等待上限（毫秒）。这个平台首包约 1~3 秒，长文件会更久",
+        "autoLaunch": "CDP 不通时是否自动拉起专用 Chrome",
+        "appMode": "用 --app=<homeUrl> 起成独立应用窗口（无地址栏、无标签页）",
+        "autoThinking": "每次发送前点亮输入框下方的「深度思考」。默认开：读代码要它先想清楚再答。关掉会快一些，但复杂逻辑题容易答错。"
+      }
+    },
+    {
+      "id": "chat-stepfun",
+      "package": "dsh-stepfun-chat",
+      "enabledInBundle": false,
+      "note": "Step 5（studio.stepfun.com）任务式，端口 9338",
+      "config": {
+        "enabled": true,
+        "cdpPort": 9338,
+        "appMode": true,
+        "chromeExe": "C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe",
+        "profileDir": "",
+        "siteUrl": "https://studio.stepfun.com/",
+        "timeoutMs": 300000,
+        "newTaskPerCall": true,
+        "formatHint": ""
+      },
+      "fieldNotes": {
+        "cdpPort": "Chrome 的 CDP 调试端口。插件用 --remote-debugging-port 拉起一个专用 Chrome。",
+        "appMode": "拉起时用 --app=<siteUrl> 起成独立应用窗口（无地址栏、无标签页），看起来就是个阶跃客户端。设成 false 就是普通浏览器窗口。",
+        "chromeExe": "Chrome 主程序。装到别处时改成你自己的路径；用 stepfun_status 的 chromeExeExists 核对。",
+        "profileDir": "专用 profile 目录，空串 = %LOCALAPPDATA%\\dsh\\chrome-profile-stepfun。用独立 profile 是为了不碰用户日常浏览器（那个开着且没有调试端口）。",
+        "siteUrl": "站点地址。",
+        "timeoutMs": "单次任务的等待上限（毫秒）。Step 5 是 agent，会调工具，5 分钟是常见量级。",
+        "newTaskPerCall": "每个任务新开一个任务页，避免把用户正在聊的会话搅乱。",
+        "formatHint": "发给 Step 5 前附加的格式约定；空串 = 不加。"
+      }
+    }
+  ]
+}
