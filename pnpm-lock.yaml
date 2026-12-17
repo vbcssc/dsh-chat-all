@@ -6,31 +6,29 @@ settings:
 
 importers:
 
-  .: {}
-
-  packages/dsh-chat-all:
+  .:
     dependencies:
       dsh-deepseek-chat:
         specifier: workspace:*
-        version: link:../dsh-deepseek-chat
+        version: link:packages/dsh-deepseek-chat
       dsh-doubao-chat:
         specifier: workspace:*
-        version: link:../dsh-doubao-chat
+        version: link:packages/dsh-doubao-chat
       dsh-ima-chat:
         specifier: workspace:*
-        version: link:../dsh-ima-chat
+        version: link:packages/dsh-ima-chat
       dsh-minimax-chat:
         specifier: workspace:*
-        version: link:../dsh-minimax-chat
+        version: link:packages/dsh-minimax-chat
       dsh-qwen-ai-chat:
         specifier: workspace:*
-        version: link:../dsh-qwen-ai-chat
+        version: link:packages/dsh-qwen-ai-chat
       dsh-qwen-chat:
         specifier: workspace:*
-        version: link:../dsh-qwen-chat
+        version: link:packages/dsh-qwen-chat
       dsh-stepfun-chat:
         specifier: workspace:*
-        version: link:../dsh-stepfun-chat
+        version: link:packages/dsh-stepfun-chat
 
   packages/dsh-deepseek-chat: {}
 

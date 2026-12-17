@@ -1,5 +1,5 @@
 {
-  "$comment": "dsh-chat-all 子插件清单 —— 唯一事实源。改这里，然后跑 `pnpm run aggregate` 重新生成 packages/dsh-chat-all/cordis.patch.yml 和每个子包自己的 cordis.patch.yml（子包那份用于单独安装）。`pnpm run aggregate:check` 校验产物是否与清单一致。",
+  "$comment": "dsh-chat-all 子插件清单 —— 唯一事实源。改这里，然后跑 `pnpm run aggregate` 重新生成仓库根的 cordis.patch.yml 和每个子包自己的 cordis.patch.yml（后者用于单独安装）。`pnpm run aggregate:check` 校验产物是否与清单一致。",
   "shell": {
     "name": "dsh-chat-all",
     "idPrefix": "chat-"

@@ -2,8 +2,8 @@
 /**
  * 从仓库根的 aggregate.json 生成两处 cordis.patch.yml：
  *
- *   1. packages/dsh-chat-all/cordis.patch.yml —— 聚合壳，七条 insert，行 id 带 chat- 前缀
- *   2. packages/<子包>/cordis.patch.yml       —— 子包单独安装时用，一条 insert，id = 包名
+ *   1. cordis.patch.yml                   —— 聚合壳（就是仓库根这个包），七条 insert，行 id 带 chat- 前缀
+ *   2. packages/<子包>/cordis.patch.yml   —— 子包单独安装时用，一条 insert，id = 包名
  *
  * 一份清单两个产物，是为了让「整包挂载」和「只装一个」共用同一套默认配置，
  * 不会出现壳里改了端口、子包那份还停在旧值的情况。
@@ -19,6 +19,8 @@ import { fileURLToPath } from 'node:url'
 const HERE = path.dirname(fileURLToPath(import.meta.url))
 const ROOT = path.dirname(HERE)
 const MANIFEST = path.join(ROOT, 'aggregate.json')
+/** 壳的 patch 文件名：必须在仓库根，且与根 package.json 的 dsh.bundle.patch 逐字一致。 */
+const SHELL_PATCH = './cordis.patch.yml'
 const CHECK_ONLY = process.argv.includes('--check')
 
 /** YAML 标量渲染：只覆盖这份清单用得到的类型。 */
@@ -147,13 +149,28 @@ function readManifest() {
   return manifest
 }
 
+/**
+ * 壳就是仓库根这个包：DSH 的安装器读的是「你给的那个路径下的 package.json」，
+ * 所以壳必须在根上，否则从本地目录或 GitHub 地址安装都会报 declares no dsh.bundle。
+ */
+function assertShellIsRepoRoot(manifest) {
+  const pkgPath = path.join(ROOT, 'package.json')
+  if (!fs.existsSync(pkgPath)) throw new Error('仓库根没有 package.json，聚合壳必须放在仓库根')
+  const pkg = JSON.parse(fs.readFileSync(pkgPath, 'utf8'))
+  if (pkg.name !== manifest.shell.name) {
+    throw new Error(`仓库根 package.json 的 name 是 ${pkg.name}，清单里 shell.name 是 ${manifest.shell.name}；` +
+      '两者必须一致，否则装进 profile 的包名与壳的 patch 对不上')
+  }
+  if (pkg.dsh?.bundle?.patch !== SHELL_PATCH) {
+    throw new Error(`仓库根 package.json 的 dsh.bundle.patch 是 ${JSON.stringify(pkg.dsh?.bundle?.patch)}，` +
+      `必须是 ${SHELL_PATCH}，否则 DSH 安装器会报 declares no dsh.bundle`)
+  }
+}
+
 /** 收集要写入的文件。 */
 function buildOutputs(manifest) {
-  const outputs = []
-  if (!fs.existsSync(path.join(ROOT, 'packages', manifest.shell.name, 'package.json'))) {
-    throw new Error(`聚合壳 packages/${manifest.shell.name} 还没建（缺 package.json）`)
-  }
-  outputs.push({ file: path.join(ROOT, 'packages', manifest.shell.name, 'cordis.patch.yml'), content: renderShellPatch(manifest) })
+  assertShellIsRepoRoot(manifest)
+  const outputs = [{ file: path.join(ROOT, SHELL_PATCH), content: renderShellPatch(manifest) }]
   for (const row of manifest.rows) {
     outputs.push({ file: path.join(ROOT, 'packages', row.package, 'cordis.patch.yml'), content: renderPackagePatch(manifest, row) })
   }

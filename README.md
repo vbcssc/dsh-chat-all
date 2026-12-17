@@ -1,14 +1,18 @@
 # dsh-chat-all
 
-七个 chat 插件集中到一个仓库：`packages/` 下是七个子插件和一个聚合壳 `dsh-chat-all`，`extras/` 下是桌面快捷方式迁移包。
+七个 chat 插件集中到一个仓库：**仓库根这个包就是聚合壳 `dsh-chat-all`**，子插件在 `packages/` 下，桌面快捷方式迁移包在 `extras/` 下。
 
 聚合壳本身不注册任何工具，它是一张 `cordis.patch.yml`：把七个子插件逐条 `insert` 进 profile。**一个 bundle 挂七个子插件，每个子插件仍是一条独立配置行**，可以单独 `enabled: false`；子包也都保留了自己的 `dsh.bundle` 声明，所以也可以完全不用壳、只装其中一个。
 
 ## 目录
 
 ```
+package.json             壳的清单：name=dsh-chat-all，dsh.bundle → ./cordis.patch.yml
+lib/index.js             壳的代码（空插件，只为能被 import 和 apply）
+cordis.patch.yml         壳的 patch（生成，8 条 insert）
+aggregate.json           子插件清单（唯一事实源：包名、默认配置、字段注释）
+scripts/aggregate.mjs    从 aggregate.json 生成 8 份 cordis.patch.yml
 packages/
-  dsh-chat-all/          聚合壳：lib/index.js（空插件）+ cordis.patch.yml（生成）
   dsh-deepseek-chat/     DeepSeek 网页版
   dsh-doubao-chat/       豆包桌面客户端（Electron）
   dsh-ima-chat/          腾讯 ima 网页版
@@ -16,10 +20,10 @@ packages/
   dsh-qwen-chat/         千问网页版
   dsh-qwen-ai-chat/      Qwen4-Max 体验页
   dsh-stepfun-chat/      Step 5
-scripts/aggregate.mjs    从 aggregate.json 生成 8 份 cordis.patch.yml
-aggregate.json           子插件清单（唯一事实源：包名、默认配置、字段注释）
 extras/dsh-chat-shortcuts/   桌面快捷方式迁移包（图标 + 安装脚本）
 ```
+
+**壳为什么在仓库根**：DSH 的安装器读的是「你给的那个路径下的 `package.json`」，要求里面有 `dsh.bundle`。壳如果在 `packages/dsh-chat-all/`，那么无论是从仓库根装、还是从 GitHub 地址装，都会报 `declares no dsh.bundle`（读到的根 `package.json` 是 monorepo 管理器的）。把壳放到根，仓库根就是可安装的包。
 
 ## 七个子插件
 
@@ -33,13 +37,13 @@ extras/dsh-chat-shortcuts/   桌面快捷方式迁移包（图标 + 安装脚本
 | `dsh-minimax-chat` | MiniMax Code，任务式 | 9335 | **关** |
 | `dsh-stepfun-chat` | Step 5，任务式 | 9338 | **关** |
 
-后三个在整合前本机就没有挂载，所以清单里标了 `"enabledInBundle": false`——它们照样装好、照样能一条配置启用，只是重启后不会突然出现在工具面里。想用哪个，把 `packages/dsh-chat-all/cordis.patch.yml` 里对应行的 `enabled` 改成 `true`（或直接在 `aggregate.json` 里删掉那个 `enabledInBundle` 再重新生成）。
+后三个在整合前本机就没有挂载，所以清单里标了 `"enabledInBundle": false`——它们照样装好、照样能一条配置启用，只是重启后不会突然出现在工具面里。想用哪个，把根目录 `cordis.patch.yml` 里对应行的 `enabled` 改成 `true`（或直接在 `aggregate.json` 里删掉那个 `enabledInBundle` 再重新生成）。
 
 ## 清单与生成
 
 `aggregate.json` 是唯一事实源：每行一个子插件，带包名、默认配置和每个字段的中文注释。`scripts/aggregate.mjs` 从它生成两处产物：
 
-1. `packages/dsh-chat-all/cordis.patch.yml` —— 聚合壳，8 条 insert（壳自己 + 七个子插件），行 id 带 `chat-` 前缀；
+1. `cordis.patch.yml`（仓库根）—— 聚合壳，8 条 insert（壳自己 + 七个子插件），行 id 带 `chat-` 前缀；
 2. `packages/<子包>/cordis.patch.yml` —— 子包单独安装时用，1 条 insert，id 等于包名。
 
 一份清单两个产物，是为了让「整包挂载」和「只装一个」共用同一套默认配置，不会出现壳里改了端口、子包那份还停在旧值。
@@ -60,15 +64,16 @@ pnpm run check              # 上面两件事
 子包没有外部依赖，全部用本地 `link:`：
 
 ```sh
-# 1) 克隆/更新本仓库后，先在仓库里装一次 workspace（建 packages/dsh-chat-all/node_modules 下的子包链接）
+# 1) 克隆/更新本仓库后，先在仓库里装一次 workspace（建 node_modules 下的子包链接）
 cd D:/docker_and_big_models/开源仓库-分析区/dsh-chat-all
 pnpm install
 
-# 2) profile 里加上聚合壳（其余七个子包也要保留 link：
-#    壳的 patch 按包名 insert，解析要从 profile 的 node_modules 找得到）
+# 2) 装聚合壳 —— link 到仓库根，不是 packages/ 下面
 cd ~/.dsh/profiles/desktop
-dsh plugin add "link:D:/docker_and_big_models/开源仓库-分析区/dsh-chat-all/packages/dsh-chat-all"
+dsh plugin add "link:D:/docker_and_big_models/开源仓库-分析区/dsh-chat-all"
 ```
+
+也可以不走命令行：桌面端的「添加插件」对话框里，**本地目录填仓库根**，或者直接填 GitHub 地址 `vbcssc/dsh-chat-all`——两种都指向根包 `dsh-chat-all`。装完再把那七个子包的 `link:` 留在 profile 里（壳的 patch 按包名 insert，解析要从 profile 的 `node_modules` 找得到）；子包本身已经在壳的 `node_modules` 里，profile 那条属于双保险。
 
 然后编辑 `~/.dsh/profiles/desktop/package.json` 的 `dsh.profile.bundles`：删掉原来那几条 chat 包名，换成一条 `dsh-chat-all`。重启 DSH 生效。
 
