@@ -29,6 +29,18 @@ const MAX_INJECT_CHARS = 300000
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms))
 
+/**
+ * tools/chat.mjs 本次是提交新问题，还是只恢复页面上已有的回答。
+ * 父进程给每个新任务都分配 jobId 用于事件关联，所以必须看 prompt，不能看有没有 jobId：
+ * 带 prompt 的新任务始终走 ask；只有单独带 jobId、没有 prompt 才是只读 poll。
+ */
+export function selectChatMode(options = {}) {
+  const { prompt = '', jobId = '' } = options || {}
+  if (typeof prompt === 'string' && prompt.trim()) return 'ask'
+  if (typeof jobId === 'string' && jobId.trim()) return 'poll'
+  return 'invalid'
+}
+
 /** 一条 CDP 连接。 */
 export class CdpSession {
   constructor(ws, target) {
@@ -192,6 +204,39 @@ export function parseUsageFromSse(text) {
   } catch { return null }
   return last
 }
+/**
+ * 从模型 bubble 的纯文本诊断里解析平台错误（例如 SSE_TRANSPORT）。
+ * 页面把这类错误渲染成圆角 bubble 里的普通文字，不出现在 .x-markdown 中。
+ * 返回 { code, requestId, message } 或 null。
+ */
+export function parsePageError(text) {
+  if (!text || typeof text !== 'string') return null
+  const code = text.match(/(?:错误码|error\s*code)\s*[:：]\s*([A-Za-z0-9_.-]+)/i)
+  if (!code) return null
+  const rid = text.match(/RequestId\s*[:：]\s*([A-Za-z0-9-]+)/i)
+  const lines = text.split(/\r?\n/).map((x) => x.trim()).filter(Boolean)
+  const codeLine = lines.findIndex((x) => /错误码|error\s*code/i.test(x))
+  const before = lines.slice(0, Math.max(0, codeLine)).filter((x) => !/^Qwen4-Max$/i.test(x))
+  return { code: code[1], requestId: rid ? rid[1] : '', message: before[before.length - 1] || '' }
+}
+
+/** 把页面错误拼成一条能直接给调用方定位问题的错误信息。 */
+export function formatPageError(pageError) {
+  const message = pageError?.message || '页面报告生成失败'
+  const bits = [`错误码：${pageError.code}`]
+  if (pageError.requestId) bits.push(`RequestId：${pageError.requestId}`)
+  return `千问 AI 平台生成失败：${message}（${bits.join('，')}）`
+}
+
+function pageFailure(pageError, checkpoint) {
+  const err = new Error(formatPageError(pageError))
+  err.pageError = pageError
+  if (checkpoint && typeof checkpoint.interrupt === 'function') {
+    checkpoint.interrupt(err)
+    err.checkpoint = checkpoint.info()
+  }
+  return err
+}
 
 export class QwenAiBridge {
   constructor(options = {}) {
@@ -209,6 +254,8 @@ export class QwenAiBridge {
     this._usageCaptureStarted = false
     /** requestId → 正在跟踪的 console4Json 请求 */
     this._usageReqIds = new Map()
+    /** 在途的 console4Json 回答流（不含 OPTIONS 预检）：流没下载完，回答就不算结束 */
+    this._activeAnswerStreams = new Set()
     /** 最近一次从响应体里解析出的 usage */
     this._usageLast = null
   }
@@ -279,18 +326,22 @@ export class QwenAiBridge {
     await this.session.send('Network.enable').catch(() => {})
   }
 
-  /** 事件处理：记住 console4Json 的 requestId，等它加载完再取响应体。 */
+  /** 事件处理：记住 console4Json 的 requestId，等它加载完再取响应体；同时在途状态用于判断回答是否真的结束。 */
   async _onUsageEvent(msg) {
     if (!msg || !msg.method) return
+    const id = msg.params?.requestId
     if (msg.method === 'Network.requestWillBeSent') {
       const url = String(msg.params?.request?.url || '')
-      if (/console4Json/.test(url)) this._usageReqIds.set(msg.params.requestId, url)
+      const method = String(msg.params?.request?.method || '').toUpperCase()
+      if (!/console4Json/.test(url) || method === 'OPTIONS') return
+      this._usageReqIds.set(id, url)
+      this._activeAnswerStreams.add(id)
       return
     }
     if (msg.method === 'Network.loadingFinished') {
-      const id = msg.params?.requestId
       if (!this._usageReqIds.has(id)) return
       this._usageReqIds.delete(id)
+      this._activeAnswerStreams.delete(id)
       let text = ''
       try {
         const r = await this.session.send('Network.getResponseBody', { requestId: id })
@@ -299,12 +350,24 @@ export class QwenAiBridge {
       } catch { return }
       const u = parseUsageFromSse(text)
       if (u) this._usageLast = { ...u, capturedAt: Date.now() }
+      return
+    }
+    if (msg.method === 'Network.loadingFailed') {
+      if (!this._usageReqIds.has(id)) return
+      this._usageReqIds.delete(id)
+      this._activeAnswerStreams.delete(id)
     }
   }
 
-  /** 清掉上一轮留下的用量。 */
+  /** 是否还有本轮回答的 SSE 流在途。 */
+  isStreamActive() {
+    return this._activeAnswerStreams.size > 0
+  }
+
+  /** 清掉上一轮留下的用量，以及上一次提交可能残留的在途流标记。 */
   async resetUsage() {
     this._usageLast = null
+    this._activeAnswerStreams.clear()
   }
 
   /**
@@ -501,16 +564,69 @@ export class QwenAiBridge {
   }
 
   /**
+   * 显式取消：点击页面上可见的「停止生成」按钮，让平台真正停下这一轮。
+   * 只断开 CDP 不会停止页面里的 fetch/SSE，所以取消任务时必须调用这里。
+   * @returns {Promise<{wasGenerating:boolean,clicked:boolean,stopped:boolean}>}
+   */
+  async stopGenerating() {
+    const locate = `(() => {
+      const vis = (el) => {
+        const rect = el.getBoundingClientRect()
+        const style = getComputedStyle(el)
+        return rect.width > 0 && rect.height > 0 && style.visibility !== 'hidden' && style.display !== 'none'
+      }
+      const el = [...document.querySelectorAll('button, [role="button"]')].find((x) => {
+        if (!vis(x)) return false
+        const label = [x.getAttribute('title') || '', x.getAttribute('aria-label') || '', (x.innerText || '').trim().slice(0, 20)].join(' ')
+        return /停止(生成|回答|输出|回复)/.test(label)
+      })
+      if (!el) return null
+      const r = el.getBoundingClientRect()
+      return { x: r.x + r.width / 2, y: r.y + r.height / 2 }
+    })()`
+    const btn = await this.session.evaluate(locate).catch(() => null)
+    if (!btn) return { wasGenerating: false, clicked: false, stopped: true }
+    await this.session.evaluate(`(() => {
+      const vis = (el) => {
+        const rect = el.getBoundingClientRect()
+        const style = getComputedStyle(el)
+        return rect.width > 0 && rect.height > 0 && style.visibility !== 'hidden' && style.display !== 'none'
+      }
+      const el = [...document.querySelectorAll('button, [role="button"]')].find((x) => {
+        if (!vis(x)) return false
+        const label = [x.getAttribute('title') || '', x.getAttribute('aria-label') || '', (x.innerText || '').trim().slice(0, 20)].join(' ')
+        return /停止(生成|回答|输出|回复)/.test(label)
+      })
+      if (el) el.click()
+      return !!el
+    })()`).catch(() => false)
+    await sleep(800)
+    let stopped = !(await this.isGenerating())
+    if (!stopped) {
+      // Ant Design 按钮偶尔不响应 DOM click，再退回真实鼠标事件。
+      for (const type of ['mousePressed', 'mouseReleased']) {
+        await this.session.send('Input.dispatchMouseEvent', { type, x: btn.x, y: btn.y, button: 'left', clickCount: 1 }).catch(() => {})
+      }
+      await sleep(1000)
+      stopped = !(await this.isGenerating())
+    }
+    return { wasGenerating: true, clicked: true, stopped }
+  }
+
+  /**
    * 读最后一条回答的正文。
    *
    * 开着「深度思考」时，一个 bubble 里会出现两个 .x-markdown：折叠的思考过程
    * （在 .ant-accordion-group 里）和正文。只取折叠区之外的那个，否则拿到的是
    * 思考内容、或者生成中那几个点。
+   *
+   * 平台错误（如错误码 SSE_TRANSPORT）是 bubble 里的普通文字、不在 markdown 里；
+   * 此时 text 为空，但会带 error: { code, requestId, message }，由 waitAnswer 立即抛出。
    */
   async readAnswer() {
     const raw = await this.session.evaluate(`(() => {
       const bs = [...document.querySelectorAll('.ant-bubble-start')]
-      if (!bs.length) return JSON.stringify({ count: 0, text: '' })
+      if (!bs.length) return JSON.stringify({ count: 0, text: '', diagnostic: '' })
       const body = (b) => {
         const all = [...b.querySelectorAll('.x-markdown, .ant-markdown')]
         const md = all.find((el) => !el.closest('.ant-accordion-group'))
@@ -519,26 +635,86 @@ export class QwenAiBridge {
         // 生成过程中的占位符，不算有内容
         return /^[.…·\\s]*$/.test(t) ? '' : t
       }
+      // 错误信息不在 markdown 里：只收集 bubble 中 markdown 之外的文字，避免把正常回答里的“错误码”误判。
+      const diagnostic = (b) => {
+        const whole = (b.innerText || '').trim()
+        if (!/(错误码|error\\s*code|RequestId)\\s*[:：]/i.test(whole)) return ''
+        const parts = []
+        const walker = document.createTreeWalker(b, NodeFilter.SHOW_TEXT)
+        let node
+        while ((node = walker.nextNode())) {
+          const el = node.parentElement
+          if (!el || el.closest('.x-markdown, .ant-markdown, script, style')) continue
+          const piece = (node.nodeValue || '').trim()
+          if (piece) parts.push(piece)
+        }
+        return parts.join('\\n').slice(0, 2000)
+      }
       const last = bs[bs.length - 1]
-      return JSON.stringify({ count: bs.length, text: body(last) })
+      return JSON.stringify({ count: bs.length, text: body(last), diagnostic: diagnostic(last) })
     })()`).catch(() => null)
     if (!raw) return { count: 0, text: '' }
-    return JSON.parse(raw)
+    let snapshot
+    try { snapshot = JSON.parse(raw) } catch { return { count: 0, text: '' } }
+    const pageError = parsePageError(snapshot.diagnostic)
+    return {
+      count: snapshot.count,
+      text: snapshot.text || '',
+      ...(pageError ? { error: pageError } : {}),
+    }
   }
 
   /**
-   * 等回答写完。
+   * 是否还在生成。
    *
-   * 判据：正文非空、长度不再变化、并稳定一段时间。正文为空时说明还在生成，
-   * 或者这一轮还没开始——两种情况都不算完成。
+   * 生成期间页面把发送按钮换成可见的「停止生成」按钮，回答结束（或失败）才换回发送按钮。
+   * 深度思考时正文区可能只有折叠区里的 Thinking... 占位符，正文长时间为空，
+   * 所以不能靠正文长度判断是否结束。探针失败时按仍在生成处理，宁可等超时也不提前交卷。
    */
-  async waitAnswer({ baselineCount = 0, timeoutMs = 180000, settleMs = 2500 } = {}) {
+  async isGenerating() {
+    const r = await this.session.evaluate(`(() => {
+      const vis = (el) => {
+        const rect = el.getBoundingClientRect()
+        const style = getComputedStyle(el)
+        return rect.width > 0 && rect.height > 0 && style.visibility !== 'hidden' && style.display !== 'none'
+      }
+      return [...document.querySelectorAll('button, [role="button"]')].some((el) => {
+        if (!vis(el)) return false
+        const label = [
+          el.getAttribute('title') || '',
+          el.getAttribute('aria-label') || '',
+          (el.innerText || '').trim().slice(0, 20),
+        ].join(' ')
+        return /停止(生成|回答|输出|回复)/.test(label)
+      })
+    })()`).catch(() => true)
+    return r !== false
+  }
+
+  /**
+   * 等回答写完。timeoutMs 只是这一次等待的预算，不是生成上限。
+   *
+   * status=completed 的判据：正文非空，并且同时满足三件事才收尾：
+   * 1. 正文稳定不变（markdown 分段渲染时会有超过 2.5 秒的停顿）；
+   * 2. 页面已不再显示「停止生成」（DOM 状态）；
+   * 3. console4Json 的 SSE 流已经 loadingFinished（网络层兜底，防止按钮判据失效）。
+   *
+   * 预算用完时，只要还在生成（包括只有 Thinking... 占位、正文为空），就返回
+   * { status: 'generating', partialChars, seconds } 让调用方续取（text 只供内部/直调方看进度，
+   * 不会进入工具返回值）；绝不能把这种情况标成 truncated，否则模型会误以为回答被截断而发送
+   * “继续”打断原生成。若页面已空闲且没有任何正文，才属于真的没有给出回答。
+   */
+  async waitAnswer({ baselineCount = 0, timeoutMs = 180000, settleMs = 2500, pollMs = 700, checkpoint = null } = {}) {
     const started = Date.now()
+    const budget = Number.isFinite(timeoutMs) ? timeoutMs : Number.POSITIVE_INFINITY
     let lastText = ''
     let stableSince = 0
-    while (Date.now() - started < timeoutMs) {
-      await sleep(700)
-      const { count, text } = await this.readAnswer()
+    while (Date.now() - started < budget) {
+      await sleep(pollMs)
+      const { count, text, error: pageError } = await this.readAnswer()
+      // 先落盘这一轮看到的正文，再处理错误：即使页面随后把正文替换成错误提示，快照也已在磁盘。
+      if (checkpoint && count > baselineCount && text) checkpoint.update(text)
+      if (pageError && count > baselineCount) throw pageFailure(pageError, checkpoint)
       if (count <= baselineCount || !text) {
         lastText = text
         stableSince = 0
@@ -549,17 +725,41 @@ export class QwenAiBridge {
         stableSince = Date.now()
         continue
       }
-      if (stableSince && Date.now() - stableSince >= settleMs) {
-        return { text, truncated: false, seconds: (Date.now() - started) / 1000 }
+      // 只要仍在生成，就不累计稳定时间：正文一段渲染完后可能停顿数秒才出下一段。
+      if (this.isStreamActive() || (await this.isGenerating())) {
+        stableSince = 0
+        continue
+      }
+      if (!stableSince) stableSince = Date.now()
+      if (Date.now() - stableSince >= settleMs) {
+        checkpoint?.complete?.(text)
+        return { status: 'completed', text, truncated: false, seconds: (Date.now() - started) / 1000 }
       }
     }
-    if (!lastText) {
-      throw new Error(
-        `千问 AI 平台没有给出回答（等了 ${Math.round((Date.now() - started) / 1000)}s）。\n` +
-        '常见原因：额度用完、页面停在错误状态，或输入内容超长没有被接受。'
-      )
+
+    // 预算到期：再取一次快照，不能把“仍在生成”当成失败或截断。
+    const final = await this.readAnswer()
+    if (checkpoint && final.count > baselineCount && final.text) checkpoint.update(final.text)
+    if (final.error && final.count > baselineCount) throw pageFailure(final.error, checkpoint)
+    const partialText = final.count > baselineCount && final.text ? final.text : lastText
+    const busy = this.isStreamActive() || (await this.isGenerating())
+    if (busy || partialText) {
+      return {
+        status: 'generating',
+        text: partialText || '',
+        partialChars: (partialText || '').length,
+        seconds: (Date.now() - started) / 1000,
+      }
     }
-    return { text: lastText, truncated: true, seconds: (Date.now() - started) / 1000 }
+    const err = new Error(
+      `千问 AI 平台没有给出回答（等了 ${Math.round((Date.now() - started) / 1000)}s）。\n` +
+      '常见原因：额度用完、页面停在错误状态，或输入内容超长没有被接受。'
+    )
+    if (checkpoint && typeof checkpoint.interrupt === 'function') {
+      checkpoint.interrupt(err)
+      err.checkpoint = checkpoint.info()
+    }
+    throw err
   }
 
   /**
@@ -568,7 +768,7 @@ export class QwenAiBridge {
    * files 里的文件会被**读成文本注入消息**，而不是走平台的附件上传——
    * 因为上传只把摘要给模型，看不到全文。
    */
-  async ask({ prompt, files = [], timeoutMs = this.timeoutMs, newChat = true } = {}) {
+  async ask({ prompt, files = [], timeoutMs = this.timeoutMs, newChat = true, onGenerating = null, pollMs = 700, settleMs = 2500, checkpoint = null } = {}) {
     const t0 = Date.now()
     if (!prompt || !String(prompt).trim()) throw new Error('prompt 不能为空')
 
@@ -585,6 +785,11 @@ export class QwenAiBridge {
     }
 
     if (newChat) {
+      // 页面可能还留着本进程不知道的生成（DSH 重启后旧收集进程丢失，或用户刚手动提问）。
+      // 这时刷新等于丢弃原回答；宁可拒绝新提问，也不能把「继续」当新问题覆盖它。
+      if (await this.isGenerating()) {
+        throw new Error('千问页面上已有一轮回答仍在生成，且不属于当前可续取的任务。请不要发「继续」或重复提问；等它完成或手动停止后再开始新问题。')
+      }
       const ok = await this.newChat()
       if (!ok) throw new Error('没能打开对话页（页面可能卡住或加载失败）')
     } else if (!(await this.hasComposer())) {
@@ -606,18 +811,109 @@ export class QwenAiBridge {
     await this.resetUsage()
     await this.submit()
 
-    const waited = await this.waitAnswer({ baselineCount: before.count, timeoutMs })
+    let waited = await this.waitAnswer({ baselineCount: before.count, timeoutMs, pollMs, settleMs, checkpoint })
+    if (waited.status === 'generating') {
+      const partialChars = waited.partialChars ?? waited.text.length
+      if (typeof onGenerating === 'function') {
+        // 收集进程：只报告“还在生成”，随后在同一连接上继续等，不能退出或重发。
+        await onGenerating({ partialChars, seconds: (Date.now() - t0) / 1000, checkpoint: checkpoint?.info?.() })
+        waited = await this.waitAnswer({
+          baselineCount: before.count,
+          timeoutMs: Number.POSITIVE_INFINITY,
+          pollMs,
+          settleMs,
+          checkpoint,
+        })
+      } else {
+        // 单次调用：返回可续取的 pending，不把半截正文塞进 answer，也不标 truncated。
+        return {
+          status: 'generating',
+          partialChars,
+          seconds: (Date.now() - t0) / 1000,
+          injectedBytes: block.bytes,
+          files: block.names,
+          messageChars: message.length,
+          thinking,
+          ...(checkpoint ? { checkpoint: checkpoint.info() } : {}),
+        }
+      }
+    }
     // 本轮 SSE 响应里的 token 统计（页面 hook 抄下来的）
     const usage = await this.readUsage().catch(() => null)
     return {
+      status: 'completed',
       answer: waited.text,
-      truncated: waited.truncated,
+      truncated: Boolean(waited.truncated),
       seconds: (Date.now() - t0) / 1000,
       injectedBytes: block.bytes,
       files: block.names,
       messageChars: message.length,
       thinking,
       ...(usage ? { usage } : {}),
+    }
+  }
+
+  /**
+   * 续取一个仍在页面上的回答：只读 DOM，不导航、不输入、不提交。
+   * 给原收集进程与新的只读轮询脚本共用；父进程续取时通常直接向原收集进程要最终结果，
+   * 只有父进程重启后才用这里的 DOM 模式，此时原 SSE 的 usage 抓不到是正常的。
+   */
+  async poll({ jobId = '', timeoutMs = this.timeoutMs, settleMs = 2500, pollMs = 700, onGenerating = null, signal = null, checkpoint = null } = {}) {
+    if (!jobId || !String(jobId).trim()) throw new Error('jobId 不能为空')
+    const started = Date.now()
+    const reportEvery = Number.isFinite(timeoutMs) && timeoutMs > 0 ? timeoutMs : Number.POSITIVE_INFINITY
+    let reportAt = started + reportEvery
+    let lastText = ''
+    let lastActivity = started
+    for (;;) {
+      if (signal?.aborted) throw new Error('调用被取消')
+      const now = await this.readAnswer().catch(() => null)
+      // poll 是页面还在、但原收集进程已经丢失时的只读恢复；同样先落盘再处理错误。
+      if (checkpoint && now?.text) checkpoint.update(now.text)
+      if (now?.error) throw pageFailure(now.error, checkpoint)
+      const txt = now?.text || ''
+      if (txt && txt !== lastText) {
+        lastText = txt
+        lastActivity = Date.now()
+      }
+      const latest = txt || lastText
+      const generating = await this.isGenerating()
+      const active = this.isStreamActive()
+      if (!generating && !active) {
+        let ready = lastText
+        // 正常情况下只会累积出一条回答。万一期间页面被外部推进到下一轮、出现了多个
+        // 文本 bubble，就不能把旧 lastText 当成这一轮的完整结果，只能报仍在继续。
+        const whole = await this.readAnswer().catch(() => null)
+        if (whole && (whole.count <= 1 || whole.text === ready)) ready = whole.text || ''
+        else ready = ''
+        if (ready && Date.now() - lastActivity >= settleMs) {
+          checkpoint?.complete?.(ready)
+          const usage = await this.readUsage().catch(() => null)
+          return {
+            status: 'completed',
+            answer: ready,
+            truncated: false,
+            seconds: (Date.now() - started) / 1000,
+            usage,
+          }
+        }
+      }
+      const at = Date.now()
+      if (at >= reportAt) {
+        if (typeof onGenerating === 'function') {
+          await onGenerating({ partialChars: latest.length, seconds: (at - started) / 1000, checkpoint: checkpoint?.info?.() })
+          reportAt = Date.now() + reportEvery
+          continue
+        }
+        return {
+          status: 'generating',
+          partialChars: latest.length,
+          seconds: (at - started) / 1000,
+          text: latest,
+          ...(checkpoint ? { checkpoint: checkpoint.info() } : {}),
+        }
+      }
+      await sleep(Math.min(pollMs, Math.max(1, reportAt - at)))
     }
   }
 
