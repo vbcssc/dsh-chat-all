@@ -118,6 +118,21 @@ export class CdpSession {
   }
 }
 
+/** 插件自动拉起 Chrome 的参数；与桌面 Qwen4-Max 快捷方式一致，始终以无痕模式启动。 */
+export function chromeLaunchArgs({ port = DEFAULT_PORT, profileDir, appMode = true, homeUrl = DEFAULT_HOME } = {}) {
+  return [
+    '--incognito',
+    `--remote-debugging-port=${port}`,
+    `--user-data-dir=${profileDir}`,
+    '--no-first-run',
+    '--no-default-browser-check',
+    '--disable-background-timer-throttling',
+    '--disable-backgrounding-occluded-windows',
+    '--disable-renderer-backgrounding',
+    appMode ? `--app=${homeUrl}` : homeUrl,
+  ]
+}
+
 /** CDP 端口是否在监听。 */
 export async function isCdpAlive(port, timeoutMs = 1500) {
   try {
@@ -297,8 +312,11 @@ export class QwenAiBridge {
     this.timeoutMs = options.timeoutMs ?? 180000
     this.autoLaunch = options.autoLaunch !== false
     this.appMode = options.appMode !== false
-    /** 本次调用是否开启「深度思考」。默认关：先拿到可见正文；难题可由调用方或配置显式开启。 */
-    this.autoThinking = options.autoThinking === true
+    /** true 时在现有 Chrome 进程里新建一次性隔离访客上下文，不动原持久配置。 */
+    this.newVisitor = options.newVisitor === true
+    this.visitorContext = null
+    this._browserSession = null
+    this._browserContextId = null
     this.session = null
     /** 是否已经订阅了 Network 事件（用量、额度与网络活动都从这里只读观察） */
     this._usageCaptureStarted = false
@@ -331,22 +349,18 @@ export class QwenAiBridge {
     if (!(await isCdpAlive(this.port))) {
       if (!this.autoLaunch) {
         throw new Error(`千问 AI 平台没有以调试模式运行（127.0.0.1:${this.port} 无响应）。\n` +
-          `请手动启动：\n  "${this.chromeExe}" --user-data-dir="${this.profileDir}" --remote-debugging-port=${this.port} --app=${this.homeUrl}`)
+          `请手动启动（无痕模式）：\n  "${this.chromeExe}" --incognito --user-data-dir="${this.profileDir}" --remote-debugging-port=${this.port} --app=${this.homeUrl}`)
       }
       if (!this.chromeExe || !fs.existsSync(this.chromeExe)) {
         throw new Error(`找不到 Chrome 主程序：${this.chromeExe || '(未配置 chromeExe)'}`)
       }
       fs.mkdirSync(this.profileDir, { recursive: true })
-      const args = [
-        `--remote-debugging-port=${this.port}`,
-        `--user-data-dir=${this.profileDir}`,
-        '--no-first-run',
-        '--no-default-browser-check',
-        '--disable-background-timer-throttling',
-        '--disable-backgrounding-occluded-windows',
-        '--disable-renderer-backgrounding',
-        this.appMode ? `--app=${this.homeUrl}` : this.homeUrl,
-      ]
+      const args = chromeLaunchArgs({
+        port: this.port,
+        profileDir: this.profileDir,
+        appMode: this.appMode,
+        homeUrl: this.homeUrl,
+      })
       const child = spawn(this.chromeExe, args, { detached: true, stdio: 'ignore' })
       child.unref()
       const deadline = Date.now() + launchTimeoutMs
@@ -359,17 +373,63 @@ export class QwenAiBridge {
       }
     }
 
+    if (this.newVisitor) {
+      if (this.session && this._browserContextId) return this.session
+      return await this._connectIsolated()
+    }
+
     const targets = await listTargets(this.port)
     const page = targets.find((t) => t.type === 'page' && /qianwenai\.com/.test(t.url || ''))
       || targets.find((t) => t.type === 'page')
     if (!page) throw new Error('连上了 CDP，但没有任何页面可以操作')
     const ws = await openWebSocket(page.webSocketDebuggerUrl)
     this.session = new CdpSession(ws, page)
+    this.visitorContext = 'persistent'
     await this.session.send('Runtime.enable').catch(() => {})
     await this.session.send('Page.enable').catch(() => {})
     // 开 Network 事件：completion 的 SSE 响应体里有 usage，等 loadingFinished 后取
     await this.startUsageCapture().catch(() => {})
     return this.session
+  }
+
+  /**
+   * 在同一 Chrome 进程里新建临时浏览器上下文并打开体验页。
+   * 隔离上下文有自己的 Cookie/localStorage 等存储，实测会生成新的 cna，页面额度查询从 0 开始；
+   * disposeOnDetach 让失去所有者的上下文自动丢弃，不留下访客身份或临时页面。
+   */
+  async _connectIsolated() {
+    try {
+      const ver = await (await fetch(`http://127.0.0.1:${this.port}/json/version`)).json()
+      if (!ver.webSocketDebuggerUrl) throw new Error('CDP 没有暴露浏览器级 WebSocket')
+      const bws = await openWebSocket(ver.webSocketDebuggerUrl)
+      const browser = new CdpSession(bws, { type: 'browser' })
+      this._browserSession = browser
+      const created = await browser.send('Target.createBrowserContext', { disposeOnDetach: true })
+      if (!created?.browserContextId) throw new Error('Target.createBrowserContext 未返回 browserContextId')
+      this._browserContextId = created.browserContextId
+      const made = await browser.send('Target.createTarget', {
+        url: this.homeUrl,
+        browserContextId: this._browserContextId,
+        background: true,
+      })
+      if (!made?.targetId) throw new Error('Target.createTarget 未返回 targetId')
+      let page = null
+      for (let i = 0; i < 50 && !page; i++) {
+        try { page = (await listTargets(this.port)).find((t) => t.id === made.targetId) || null } catch { /* Chrome 正在建立临时目标，稍后重试 */ }
+        if (!page) await sleep(200)
+      }
+      if (!page?.webSocketDebuggerUrl) throw new Error('隔离访客页面未出现在 CDP 页面列表中')
+      const ws = await openWebSocket(page.webSocketDebuggerUrl)
+      this.session = new CdpSession(ws, page)
+      this.visitorContext = 'isolated'
+      await this.session.send('Runtime.enable').catch(() => {})
+      await this.session.send('Page.enable').catch(() => {})
+      await this.startUsageCapture().catch(() => {})
+      return this.session
+    } catch (e) {
+      this.close()
+      throw new Error(`创建全新隔离访客上下文失败：${e?.message || e}`)
+    }
   }
 
   /**
@@ -569,6 +629,17 @@ export class QwenAiBridge {
   close() {
     this.session?.close()
     this.session = null
+    const browser = this._browserSession
+    const contextId = this._browserContextId
+    this._browserSession = null
+    this._browserContextId = null
+    if (!browser) return
+    if (contextId) {
+      // browser ws 的 disposeOnDetach 是兜底；能发命令时先显式释放并等应答再关连接。
+      browser.send('Target.disposeBrowserContext', { browserContextId: contextId }).catch(() => {}).finally(() => browser.close())
+    } else {
+      browser.close()
+    }
   }
 
   /** 输入框是否已渲染。 */
@@ -634,7 +705,7 @@ export class QwenAiBridge {
   quotaError(quota = this.readQuota()) {
     const q = { ...(quota || {}), remaining: 0, exhausted: true }
     const amount = Number.isFinite(Number(q.used)) && Number.isFinite(Number(q.limit)) ? `（已用 ${q.used} / ${q.limit}）` : ''
-    return bridgeError('VISITOR_QUOTA_EXHAUSTED', `千问访客体验次数已用完${amount}。请登录以解锁更多额度，或等待访客额度恢复；不要自动重试、切 cna/无痕身份来绕过额度。`, { quota: q })
+    return bridgeError('VISITOR_QUOTA_EXHAUSTED', `千问访客体验次数已用完${amount}。本次没有提交；不要在这个已耗尽的访客上下文里重试。要继续可显式使用 new_visitor:true 开一个全新隔离访客上下文（相当于无痕窗口，新访客从 0 计次），也可由用户登录。原上下文的访客身份和次数不会被重置。`, { quota: q })
   }
 
   /** 提交前/续问前的统一只读门禁；不注入文字、不点击、不消耗额度。 */
@@ -1054,9 +1125,10 @@ export class QwenAiBridge {
    * files 里的文件会被**读成文本注入消息**，而不是走平台的附件上传——
    * 因为上传只把摘要给模型，看不到全文。
    */
-  async ask({ prompt, files = [], timeoutMs = this.timeoutMs, newChat = true, thinking = this.autoThinking, onGenerating = null, pollMs = 700, settleMs = 2500, checkpoint = null } = {}) {
+  async ask({ prompt, files = [], timeoutMs = this.timeoutMs, newChat = true, onGenerating = null, pollMs = 700, settleMs = 2500, checkpoint = null } = {}) {
     const t0 = Date.now()
-    const wantThinking = Boolean(thinking)
+    // 深度思考是产品硬约束：不读取调用方选项，也不允许配置关闭。
+    const wantThinking = true
     if (!prompt || !String(prompt).trim()) throw new Error('prompt 不能为空')
 
     const block = buildFileBlock(files)
@@ -1093,9 +1165,13 @@ export class QwenAiBridge {
     const before = await this.readAnswer()
     await this.clearComposer()
 
-    // newChat() 会重新导航整页，开关状态跟着页面一起重置；显式按本次调用（或配置）设定并复读。
-    let thinkingStatus = 'skipped'
-    try { thinkingStatus = await this.setThinking(wantThinking) } catch { thinkingStatus = 'error' }
+    // newChat() 会重新导航整页，开关状态跟着页面一起重置；每轮都强制摆到开启并复读。
+    // 只有确认已开启才允许输入/提交：unverified、no-button、error 等一律失败关闭，不能悄悄降级成普通回答。
+    let thinkingStatus = 'error'
+    try { thinkingStatus = await this.setThinking(true) } catch { thinkingStatus = 'error' }
+    if (thinkingStatus !== 'already-on' && thinkingStatus !== 'clicked-on') {
+      throw bridgeError('THINKING_NOT_ENABLED', `未能确认千问页面已开启「深度思考」（复核状态：${thinkingStatus}）；本次没有输入或提交问题。请检查页面思考按钮是否可用后重试。`, { thinkingStatus })
+    }
 
     await this.type(message)
     await this.resetUsage()

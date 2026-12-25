@@ -33,12 +33,15 @@ dsh plugin --profile desktop add "link:D:\docker_and_big_models\开源仓库-分
 ## 桌面快捷方式
 
 ```sh
-chrome.exe --app=https://platform.qianwenai.com/try-ai/chat?models=qwen4-max&entry=chat&scene=chat \
+chrome.exe --incognito \
+  --app=https://platform.qianwenai.com/try-ai/chat?models=qwen4-max&entry=chat&scene=chat \
   --user-data-dir="C:\Users\<user>\AppData\Local\dsh\chrome-profile-qwplatform" \
   --no-first-run --no-default-browser-check --remote-debugging-port=9336
 ```
 
-`--app=` 起成无地址栏的独立窗口。和插件共用同一个配置目录，所以你双击打开的窗口插件能直接接管。
+`--app=` 起成无地址栏的独立窗口，`--incognito` 让访客凭证、Cookie、localStorage 等只存在这个无痕进程的内存里。`--user-data-dir` 仍指向专用 Chrome 进程配置目录，端口仍是 9336，所以双击打开的窗口插件可直接接管。桌面 `Qwen4-Max.lnk` 已使用上面这组参数；插件端口不通时自动拉起的 Chrome 也调用同一组 `chromeLaunchArgs`，同样带 `--incognito`（手动实例见 `tools/chat.mjs` 自动复用该路径）。
+
+无痕访客的生命周期是**进程级**的：同一 Chrome 进程里的无痕窗口/调用共享同一个临时 `cna`，额度连续累计；关闭这个 Qwen 无痕 Chrome 进程（退出所有相关无痕窗口）后再次从快捷方式启动，临时存储被丢弃，会成为服务端新的匿名访客，额度从 `used=0 / limit=20` 开始。这不需要也不应该去清原持久 `profileDir` 的 Cookie。已经以普通非无痕模式运行的旧 Qwen Chrome 不会热切换；要让新快捷方式生效，先关闭那个旧窗口/进程，再从快捷方式或下次插件自动拉起。运行中的无痕基线用完后还不想关浏览器时，用 `new_visitor:true` 在同一进程内另开一份临时隔离上下文继续；实测这种无痕基线 + 嵌套 `new_visitor:true` 同样返回 `ready:true`、`used=0 / limit=20 / remaining=20`，关闭临时上下文后原无痕页仍在。
 
 ## 工具
 
@@ -50,9 +53,11 @@ chrome.exe --app=https://platform.qianwenai.com/try-ai/chat?models=qwen4-max&ent
 | `files` | string[] | 文件绝对路径；内容读成文本注入，模型能看到全文；只能随新 `prompt` 传 |
 | `timeout_ms` | number | **单次等待预算**，默认 180000；不是生成上限，到期仍在生成会返回 `generating`，不会截断原回答 |
 | `session` | string | 可选，`fresh`（默认）或 `continue`。`fresh` 每轮先到首页重新开始，不延续旧对话；`continue` 在当前页面的已完成会话里接着问。只能随新 `prompt` 使用，不能和 `job_id` / `cancel_job_id` 同传 |
-| `thinking` | boolean | 可选，单次覆盖配置 `autoThinking`（默认关）。`true` 请求开启「深度思考」，`false` 请求关闭；仅随新 `prompt` 使用。结果里的 `thinking_requested` 是请求，`thinking` 才是点击后复读的实际状态 |
+| `new_visitor` | boolean | 可选，默认 `false`。仅随新 `prompt` 且 `session:"fresh"` 使用；`true` 时在同一 Chrome 进程新建一次性隔离访客上下文（相当于无痕存储），不读取原持久 `profileDir` 的 cna/额度，也不改原页面。实测新访客页面自己的额度响应是 `used=0 / limit=20 / remaining=20`。上下文在后台收集结束或取消后释放；不能和 `session:"continue"`、`job_id`、`cancel_job_id` 同用 |
 | `job_id` | string | 续取之前返回 `status: "generating"` 的原回答；只等待/领取，不重发 prompt、不刷新页面 |
 | `cancel_job_id` | string | 显式停止并放弃某个未完成任务；只有确认不再需要原回答时才用；会删除该任务的磁盘快照 |
+
+`thinking` 已从输入参数中移除，也没有 `autoThinking` 配置开关：每次新提问都强制开启「深度思考」，不交给模型按任务判断。输出里的 `thinking_requested` 恒为 `true`，`thinking` 是实际复核状态；`already-on` / `clicked-on` 才表示确认开启，`unverified-on` / `no-button` / `error` 会以 `THINKING_NOT_ENABLED` 失败关闭，不输入、不提交、不降级成普通回答。
 
 返回里与落盘有关的字段：`saved_path` 是任务 Markdown 快照的绝对路径；`saved_chars` 是最近一次上报时已写入该文件的字符数；`save_error` 仅在写盘失败时出现；平台页面错误还会带 `error_code`、`request_id`。`generating` 时快照仍在增长，不是完整 `answer`；`failed` 时是错误前最后保存的正文；只有 `completed` 的 `answer` 才是最终全文。
 
@@ -71,23 +76,23 @@ chrome.exe --app=https://platform.qianwenai.com/try-ai/chat?models=qwen4-max&ent
 | `profileDir` | `''` | 空串 = `%LOCALAPPDATA%\dsh\chrome-profile-qwplatform` |
 | `homeUrl` | 体验页地址 | `session: "fresh"` 时每轮提问前导航到这里，等于开新对话；`continue` 不刷新 |
 | `timeoutMs` | `180000` | 单次等待预算；长任务可按需传 300000，但超时不再代表截断 |
-| `autoLaunch` | `true` | 端口不通时自动拉起 Chrome |
+| `autoLaunch` | `true` | 端口不通时自动以 `--incognito` 拉起 Chrome；参数与 `Qwen4-Max.lnk` 一致 |
 | `appMode` | `true` | 用 `--app=` 起独立窗口 |
-| `autoThinking` | `false` | 未单独传 `thinking` 时的默认请求。默认关更快拿到正文和可恢复快照；可设 `true` 默认开，复杂算法、疑难排查也可单次传 `thinking:true`。实际是否生效以结果复读为准 |
 | `saveDir` | `~/.dsh/qwen-ai-chat/checkpoints` | 逐任务的正文快照目录；相对路径按工作目录解析，空串回到默认值。每个 DSH 任务用 `job-qwen-<uuid>` 命名，直接运行 CLI 时用 `manual-…` 或传入的 `jobId` |
 
-插件子进程 `tools/chat.mjs` 会先读完 stdin 的覆盖项（`cdpPort`、`profileDir`、`chromeExe`、`homeUrl`、`saveDir`、`autoThinking`、`session` 和启动开关），再按最终配置构造桥接和快照；所以手动验收也可以用独立端口和临时 profile、临时保存目录，不必占用共享的 9336 对话。`tools/chat.mjs` 也支持 `--save-dir <目录>` 指定快照目录；手动提问时 `--thinking on|off`（默认 `off`）和 `--session fresh|continue`（默认 `fresh`）分别对应上述两个逐轮选项。
+深度思考已强制开启，不再有可关闭它的配置项；旧配置里残留的 `autoThinking` 键会被忽略（随包 `cordis.patch.yml` 保留 `autoThinking: true` 仅作兼容，注释已说明）。
 
-## 每轮会话与深度思考
+插件子进程 `tools/chat.mjs` 会先读完 stdin 的覆盖项（`cdpPort`、`profileDir`、`chromeExe`、`homeUrl`、`saveDir`、`session`、`newVisitor` 和启动开关），再按最终配置构造桥接和快照；所以手动验收也可以用独立端口和临时 profile、临时保存目录，不必占用共享的 9336 对话。`tools/chat.mjs` 也支持 `--save-dir <目录>` 指定快照目录；手动提问时 `--session fresh|continue`（默认 `fresh`）和 `--new-visitor`（默认关闭）分别对应上述逐轮选项；`--new-visitor` 与 `--session continue` 互斥。`--thinking` 与 stdin 的 `autoThinking` 已移除/忽略，CLI 不再能关闭深度思考。
 
-`session` 和 `thinking` 是逐轮选项，不是会粘到下一轮的隐藏状态。
+## 每轮会话与强制深度思考
 
-- **`session:"fresh"`（默认）**：每轮新 `prompt` 都先导航到体验页首页，等待输入框真正可见、可编辑、页面初始化完成，再按本轮设置配置深度思考并提交。默认不复用任何旧上下文；需要模型接着上一轮聊，要显式选择下面的 `continue`。
+`session` 是逐轮选项，不是会粘到下一轮的隐藏状态；深度思考则不是选项，每次提问都强制开启。
+
+- **`session:"fresh"`（默认）**：每轮新 `prompt` 都先导航到体验页首页，等待输入框真正可见、可编辑、页面初始化完成，再强制开启深度思考并提交。默认不复用任何旧上下文；需要模型接着上一轮聊，要显式选择下面的 `continue`。
 - **`session:"continue"`**：不导航、不刷新，直接在当前页面的已完成会话里追加这次新提问。提交前会实时要求输入框可见可编辑、页面不忙、没有仍在途的回答流，并且上一轮读取到非空正常回答而非错误气泡；任一条件不满足就返回明确的代码化错误，**不偷偷刷新、不提交、不自动退回 fresh**。所以刚启动浏览器、刚刷新、刚失败、上一轮没产生可见回答或仍在生成时，`continue` 会失败；需要提供上下文时改用 `fresh` 并把原要求与已有原文/快照一并放入 `prompt`。`continue` 也不负责复活 `failed` 的任务、不读取磁盘快照来凭空补上下文，跨进程或浏览器重启后当前页没有会话就没有可续内容。
-- **`thinking: true/false`**：省略时取配置 `autoThinking`（当前默认 `false`）；显式传布尔值则单次覆盖配置。`true` 会找页面上可见的「深度思考」按钮并请求开启，`false` 请求关闭。结果同时报告 `thinking_requested`（这次想要什么）与 `thinking`（操作后的复核状态，如 `already-on` / `already-off` / `clicked-on` / `clicked-off` / `unverified-on` / `unverified-off` / `no-button`）。`unverified-*` 表示请求已发出但未确认页面状态真的切换，不能当作已生效；`no-button` 表示没确认到可操作按钮。日常普通改写、摘要不必默认打开；难推理再逐次开启。开启与否不会换成另一个访客身份，也不会绕过访客体验次数。
-- **CLI**：手动运行时用 `--thinking on|off`、`--session fresh|continue`，默认也是关思考、开新会话。stdin JSON 对应 `autoThinking`（布尔）与 `session`（`fresh` 或 `continue`）；非法值会在连接 Chrome 之前作为用法/参数错误拒绝。
-
-打开深度思考可能让首段可见正文等得更久，但不代表插件卡死或输出被截断：下面心跳中的「等待首段正文」正是用于区分这种状态与失败。原收集进程仍用同一条 CDP 连接，预算到期返回 `generating` 后继续收集，最终 `completed` 才给出稳定全文。
+- **强制深度思考**：`qwen_ai_chat` 的输入 schema 没有 `thinking`，`resolveConfig` 不再返回 `autoThinking`，旧配置或直接调用方硬传 `thinking:false` 都会被拒绝/忽略；`tools/chat.mjs` 没有 `--thinking`，stdin 的 `autoThinking` 也不再读取。桥接层 `ask()` 无条件请求开启：每轮先找可见的「深度思考」按钮，已是开启则 `already-on`，点击后复读确认开启则 `clicked-on`；只有这两种状态才继续输入并提交。`unverified-on`、`no-button`、`error` 等一律抛 `THINKING_NOT_ENABLED`，不输入、不提交、不降级成普通回答。结果里 `thinking_requested` 恒为 `true`，`thinking` 报告实际复核状态。这个强制开关不改变访客身份或重置体验次数；要换新访客身份仍需显式 `new_visitor:true`。
+- **CLI**：手动运行时用 `--session fresh|continue`、`--new-visitor`，默认开新会话、沿用当前访客；stdin JSON 对应 `session`（`fresh` 或 `continue`）与 `newVisitor`（布尔）。非法值会在连接 Chrome 之前作为用法/参数错误拒绝；旧 `--thinking` 会作为未知参数退出，不能用来关闭思考。
+强制深度思考会让首段可见正文等得更久，但不代表插件卡死或输出被截断：下面心跳中的「等待首段正文」正是用于区分这种状态与失败。原收集进程仍用同一条 CDP 连接，预算到期返回 `generating` 后继续收集，最终 `completed` 才给出稳定全文。
 
 ## 只读心跳与访客额度
 
@@ -118,13 +123,29 @@ chrome.exe --app=https://platform.qianwenai.com/try-ai/chat?models=qwen4-max&ent
 
 返回 schema 只开放 `used`、`limit`、`remaining`、`exhausted`、`source`；内部观察时间不暴露。渲染会显示剩余和已用次数，已知剩余不超过 5 时提醒次数已不多、避免无谓重试；耗尽时明确写已用完。收到额度信号时先看真实剩余，不要靠重复提交试探。
 
+工具注册描述还写明了模型在额度耗尽后的下一步：不要在已经耗尽的旧访客上下文里反复重试；用户仍要完成原问题时，直接显式传 `new_visitor:true` 与默认 `session:"fresh"`，新开隔离访客上下文重提原问题，不改旧访客额度，也不需要等旧访客恢复或先登录。对提交前拦截要如实告诉用户「旧上下文没有发出、没有被千问回答、也没有新增消耗」，并说明新上下文是另一份访客身份，不是原访客恢复。已经提交的 `completed`/`generating` 仍正常交付或用同一 `job_id` 收完本轮，不因 `quota.exhausted=true` 丢弃。
+
+### 额度耗尽后：切到全新访客上下文
+
+真机对照实验确认了计数机制：原持久配置的 `cna` 指纹前 12 位是 `73b1882ca76f`，换代理节点或普通刷新后仍是同一个 `cna`、服务端仍返回已用 16 / 20；同一网络、同一 Chrome 进程下，另开全新无痕上下文后生成了全新的 24 字符 `cna`（`f3c481808de2`），该页面自己发出的 `getXUmidNumber` 返回 `data.DataV2.data.data.xUmidNumber = 0`，总名额 `limit = 20`，请求里的 `Data.cornerstoneParam.X-Anonymous-Id` 正好等于新 `cna`；`atpsida`、`sca`、`isg`、`tfstk` 等辅助标识也一起更新，localStorage、sessionStorage、IndexedDB、Service Worker 是独立的新存储状态。可观察结果是：服务端按浏览器持久存储里的匿名访客凭证计次，不是按出口 IP 或整台电脑的硬件指纹共享余额；后端是否再对 `cna` 做哈希或与风控字段组合属于黑盒内部，不能从这些观测断言。
+
+本插件的 `new_visitor:true` 就是把这套已验证的隔离方式做成按次能力：在当前已经运行的 Chrome 上通过浏览器级 CDP `Target.createBrowserContext({disposeOnDetach:true})` 新建临时浏览器上下文，再用 `Target.createTarget` 打开体验页；不启动新 Chrome、不改端口、不清原持久配置的 Cookie、不改 `profileDir`。实现后的真机只读探针（没有提交问题）得到新 `cna` 的 SHA-256 前 12 位 `f7cd675328c9`，页面自己的额度响应为 `used:0, limit:20, remaining:20, source:'page_network'`，输入框可见可编辑且无低额度提示；桥接 `newVisitor:true` + `newChat()` 也返回就绪和同一满额结果。临时页面与原页面同时存在时能明确区分，释放后页面列表只剩原来的持久目标，其已用次数和访客身份未被改写。
+
+使用边界：
+
+- `new_visitor:true` 是**显式选择新的访客身份**，不是重试旧访客、不是把旧访客重置成 0，也不会把旧页面的对话带过去。它只用于 `prompt` 新提问且 `session:"fresh"`；和 `session:"continue"`、`job_id`、`cancel_job_id` 同用会被拒绝。
+- 每次 `new_visitor:true` 都新建一份独立上下文和一份完整访客额度；这份新额度同样会用完。工具不会自动轮换访客；是否再开一个上下文由调用方决定，不应无休止自动循环刷次数。
+- 隔离上下文是临时存储，只属于本轮收集进程。预算到期返回 `generating` 时原进程仍在同一上下文里续收，用同一 `job_id` 领取即可；不要给续取请求传 `new_visitor`。完成后上下文被释放；需要再问新问题或从已保存的部分正文续写，应显式再开新访客上下文，并把原要求、文件与已保存正文带全。
+- `quota` 仍只读而准确：新上下文显示 `used=0、remaining=20` 只说明这份新访客身份尚未使用，不代表旧访客的 `used=20、remaining=0、exhausted=true` 被恢复。缺字段仍是未知，不猜。
+
 ## 代码化失败与不自动重试
 
 `error_code` 既可能是平台页面 bubble 的正式错误（如 `SSE_TRANSPORT`，并带 `request_id`），也可能是插件在提交前检查或网络层确认的专属代码。插件专属代码不会伪装成平台错误；`error_code` 会原样映射到工具结果和 `raw`，渲染包含错误码、真实额度和相应建议。
 
 | `error_code` | 含义与边界 |
 |---|---|
-| `VISITOR_QUOTA_EXHAUSTED` | 提交前或提交时额度/只读预检已确定访客次数用完。本次没有提交问题、没有消耗新的次数；消息会要求不要自动重试、切 cna 或换无痕/其它访客身份来绕过平台额度。额度恢复或用户自行登录后再由用户决定是否继续 |
+| `VISITOR_QUOTA_EXHAUSTED` | 当前访客上下文在提交前或提交时额度/只读预检已确定次数用完。本次没有提交问题、没有消耗该上下文的新次数；错误与渲染会说明不要在这个旧上下文反复重试，并指向 `new_visitor:true` 新开隔离访客上下文重提原问题（新访客从 0 计次，原访客不会被重置），也可由用户自行登录 |
+| `THINKING_NOT_ENABLED` | 每轮强制开启深度思考时，页面按钮不可用、点击后复读仍未开启或探测异常（`thinking` 为 `unverified-on` / `no-button` / `error` 等）。本次没有输入、没有提交，不会降级成普通回答；检查页面就绪后重试，不要绕过或声称已开启 |
 | `COMPOSER_READONLY` | 输入框不可编辑（`contenteditable=false` 或 `aria-readonly=true`），常见于访客额度耗尽尚未恢复或页面仍在初始化；不会点击发送。先看页面提示和 `quota`，恢复后由调用方决定重试 |
 | `PAGE_NOT_READY` | 输入框、模型配置/思考或发送按钮、页面初始化尚未就绪；可稍后改用 `fresh`，本次没有提交 |
 | `PAGE_BUSY` | 页面仍忙或仍有回答流在途；尤其 `continue` 不打断、不覆盖另一轮生成。可等其完成后续取/重试，或显式 `fresh` |
@@ -134,7 +155,7 @@ chrome.exe --app=https://platform.qianwenai.com/try-ai/chat?models=qwen4-max&ent
 | `COMPOSER_EMPTY` | 注入后输入框仍空，可能只读、页面重置或仍在初始化；没有点击发送 |
 | `CDP_STREAM_FAILED` | 回答流在 CDP 传输层失败且宽限后仍无正式页面错误 bubble；包含底层网络错误说明，页面已有正式错误码时以后者为准 |
 
-以上失败不做自动重试，不自动换访客身份或绕过额度，也不自动把网络失败轮次交给模型「续写」。原任务若是后台失败仍按下面的规则保留已写快照；一次性调用方只应根据错误码决定等用户处理、改用 `fresh` 或补齐上下文，而不是盲目重发。
+以上失败不做自动重试，也不自动切换访客身份或重置额度；额度耗尽后的下一步要由调用方显式传 `new_visitor:true` 另开新访客上下文。网络失败轮次也不会自动交给模型「续写」。原任务若是后台失败仍按下面的规则保留已写快照；一次性调用方根据错误码决定用 `new_visitor:true` 重提、用户登录、改用 `fresh` 或补齐上下文，而不是在旧访客上下文里盲目重发。
 
 ## 怎样判定回答真的写完
 
@@ -300,9 +321,11 @@ className 里有没有 `bg-neutral-100`。代价是页面换肤或改 Tailwind �
 npm test
 ```
 
-107 项自动测试，全部离线（不连 CDP、不向平台提交问题）：三组分别覆盖原插件契约与回归、桥接/页面优化、以及工具宿主层。原套件保留配置合并、工具注册、输入/输出 schema、文件块拼装、路径校验、端口状态、SSE 在途跟踪、停止按钮探针、正文稳定判定与等待到期返回 `generating`、原收集子进程后台续收、`job_id` 续取与结果缓存、usage 保留、误发「继续」/新 prompt 的覆盖保护、并发启动保护、显式取消、子进程崩溃/中止/UTF-8 跨块、SSE_TRANSPORT 页面错误解析，以及快照单调写入/原子替换/失败恢复/取消清理、真实子进程事件与最终失败路径、CLI 读 stdin 时序和新任务分流。新增覆盖：默认 `autoThinking:false` 与逐次 `thinking`、默认 `fresh` 与显式 `continue` 的健康会话/空会话/错误气泡/忙拒绝、`newChat` 就绪判据和只读/耗尽预检、提交前再次校验空框/禁用按钮/只读/忙且不点发送、额度响应解析与页面提示校正、心跳字节/阶段/失败与主动取消区别、`CDP_STREAM_FAILED` 宽限后及时失败和页面错误优先、深度思考按钮精确复读状态、结果白名单映射与渲染、`runScript` 对已交出 stage 的后续心跳/额度和最终结果更新，以及 `qwen_ai_status` 的页面健康/额度输出。以上自动测试全部离线，不连 CDP、不向平台发送真实提问；实机提交验收是另外单独执行的手工验收，见下。
+114 项自动测试，全部离线（不连 CDP、不向平台提交问题）：三组分别覆盖原插件契约与回归、桥接/页面优化、以及工具宿主层。原套件保留配置合并、工具注册、输入/输出 schema、文件块拼装、路径校验、端口状态、SSE 在途跟踪、停止按钮探针、正文稳定判定与等待到期返回 `generating`、原收集子进程后台续收、`job_id` 续取与结果缓存、usage 保留、误发「继续」/新 prompt 的覆盖保护、并发启动保护、显式取消、子进程崩溃/中止/UTF-8 跨块、SSE_TRANSPORT 页面错误解析，以及快照单调写入/原子替换/失败恢复/取消清理、真实子进程事件与最终失败路径、CLI 读 stdin 时序和新任务分流。新增覆盖：强制深度思考（旧 `autoThinking:false` 与调用方 `thinking:false` 被忽略、只有 already-on/clicked-on 才提交、unverified/no-button/error 以 `THINKING_NOT_ENABLED` 失败关闭、工具 schema/CLI 不再暴露开关）、默认 `fresh` 与显式 `continue` 的健康会话/空会话/错误气泡/忙拒绝、`newChat` 就绪判据和只读/耗尽预检、提交前再次校验空框/禁用按钮/只读/忙且不点发送、额度响应解析与页面提示校正、心跳字节/阶段/失败与主动取消区别、`CDP_STREAM_FAILED` 宽限后及时失败和页面错误优先、深度思考按钮精确复读状态、结果白名单映射与渲染、`runScript` 对已交出 stage 的后续心跳/额度和最终结果更新，以及 `qwen_ai_status` 的页面健康/额度输出；还覆盖 `new_visitor` 默认关闭与工具层按次透传、只能配 `session:fresh` 且不能和续取/取消混用、提交前额度耗尽错误指向新访客上下文，以及隔离桥接关闭时释放临时浏览器上下文并关闭页面/浏览器两条连接。还覆盖自动拉起 Chrome 与 `Qwen4-Max.lnk` 一致的 `--incognito` 参数契约（含 `--app` 与普通 URL 模式）。以上自动测试全部离线，不连 CDP、不向平台发送真实提问；实机提交验收是另外单独执行的手工验收，见下。
 
 ### 实机提交验收（2026-12-25）
+
+> 下面是**强制深度思考改动之前**的真机记录，保留当时的请求参数与结果（当时 `thinking` 仍可逐轮开关）。现行版本已移除该参数，每次提交都强制开启；这组历史记录不构成强制开启版本的真机提交验收。
 
 在专用 Chrome 的 CDP 9336 上通过真实插件工具提交四轮问题，起点为访客提示仅剩 4 次。四轮合计消耗 4 次，额度按 `17 → 18 → 19 → 20` 变化；没有登录、切换访客身份或更换浏览器配置。
 

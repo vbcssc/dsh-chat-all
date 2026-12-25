@@ -24,7 +24,7 @@ const HELP = `用法:
   --prompt <文本>        要问的内容
   --file <绝对路径>      随附文件，可重复；文件内容会被读进消息（不是上传）
   --timeout <毫秒>       单次等待预算（默认 180000）；到期仍在生成会继续等，不会丢答案
-  --thinking <on|off>    本次是否开启深度思考（默认 off；on 适合复杂推理）
+  --new-visitor        新 prompt 改用全新隔离的访客上下文（不沿用原访客 cna/额度）
   --session <模式>       新 prompt：fresh（默认，刷新成新会话）或 continue（沿用当前健康会话）
   --cdp <端口>           CDP 调试端口（默认 ${DEFAULT_PORT}）
   --cdp-port <端口>      同 --cdp
@@ -44,7 +44,7 @@ const opts = {
   cdp: DEFAULT_PORT,
   exe: DEFAULT_CHROME,
   site: DEFAULT_HOME,
-  autoThinking: false,
+  newVisitor: false,
   autoLaunch: true,
   appMode: true,
   profileDir: '',
@@ -62,7 +62,7 @@ for (let i = 0; i < argv.length; i++) {
     case '--prompt': opts.prompt = argv[++i] ?? ''; break
     case '--file': opts.files.push(argv[++i]); break
     case '--timeout': opts.timeoutMs = Number(argv[++i]) || opts.timeoutMs; break
-    case '--thinking': { const v = String(argv[++i] ?? '').toLowerCase(); if (!['on', 'true', '1', 'off', 'false', '0'].includes(v)) { console.error('--thinking 只接受 on/off'); process.exit(2) } opts.autoThinking = v === 'on' || v === 'true' || v === '1'; break }
+    case '--new-visitor': opts.newVisitor = true; break
     case '--session': { const v = String(argv[++i] ?? ''); if (!['fresh', 'continue'].includes(v)) { console.error('--session 只接受 fresh 或 continue'); process.exit(2) } opts.session = v; break }
     case '--cdp': case '--cdp-port': opts.cdp = Number(argv[++i]) || DEFAULT_PORT; break
     case '--exe': opts.exe = argv[++i]; break
@@ -132,18 +132,19 @@ try {
     if (typeof j.homeUrl === 'string' && j.homeUrl) opts.site = j.homeUrl
     if (typeof j.profileDir === 'string' && j.profileDir.trim()) opts.profileDir = j.profileDir.trim()
     if (typeof j.saveDir === 'string' && j.saveDir.trim()) opts.saveDir = j.saveDir.trim()
-    if (j.autoThinking !== undefined) opts.autoThinking = Boolean(j.autoThinking)
+    if (j.newVisitor !== undefined) { if (typeof j.newVisitor !== 'boolean') throw new Error('newVisitor 必须是布尔值'); opts.newVisitor = j.newVisitor }
     if (j.session !== undefined) { if (!['fresh', 'continue'].includes(j.session)) throw new Error('session 只能是 fresh 或 continue'); opts.session = j.session }
     if (j.autoLaunch !== undefined) opts.autoLaunch = Boolean(j.autoLaunch)
     if (j.appMode !== undefined) opts.appMode = Boolean(j.appMode)
   }
+  if (opts.newVisitor && opts.session === 'continue') throw new Error('new_visitor 创建的是全新空白访客上下文，不能与 session=continue 同用；原问题请用 session=fresh 并带齐上下文')
 
   bridge = new QwenAiBridge({
     port: opts.cdp,
     chromeExe: opts.exe,
     homeUrl: opts.site,
     timeoutMs: opts.timeoutMs,
-    autoThinking: opts.autoThinking,
+    newVisitor: opts.newVisitor === true,
     autoLaunch: opts.autoLaunch,
     appMode: opts.appMode,
     ...(opts.profileDir ? { profileDir: opts.profileDir } : {}),
@@ -194,7 +195,6 @@ try {
       timeoutMs: opts.timeoutMs,
       onGenerating,
       checkpoint,
-      thinking: opts.autoThinking,
       newChat: opts.session !== 'continue',
     })
   } else if (mode === 'poll') {
@@ -246,6 +246,7 @@ try {
     ...(page?.requestId || e?.requestId ? { request_id: String(page?.requestId || e.requestId) } : {}),
     ...(failureQuota ? { quota: failureQuota } : {}),
     ...(failureHeartbeat ? { heartbeat: failureHeartbeat } : {}),
+    ...(e?.thinkingStatus ? { thinking: String(e.thinkingStatus) } : {}),
   }
   if (opts.streaming) stage(failed)
   else { const { type: _type, ...plain } = failed; out(plain) }

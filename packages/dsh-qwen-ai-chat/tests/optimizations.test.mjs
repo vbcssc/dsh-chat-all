@@ -6,7 +6,7 @@ import path from 'node:path'
 import { spawnSync } from 'node:child_process'
 
 import { apply, resolveConfig, mapQuota, mapHeartbeat, runScript } from '../lib/index.js'
-import { QwenAiBridge, parseQuotaFromResponse, parseQuotaNotice, bridgeError } from '../lib/bridge.mjs'
+import { QwenAiBridge, parseQuotaFromResponse, parseQuotaNotice, bridgeError, chromeLaunchArgs } from '../lib/bridge.mjs'
 
 function fakeCtx() {
   const tools = []
@@ -75,7 +75,7 @@ test('_onUsageEvent 只从页面 getXUmidNumber 的真实业务响应捕获额�
 })
 
 function quotaServer(state, maxAgeMs = 0) {
-  const b = new QwenAiBridge({ port: 65533, autoThinking: false })
+  const b = new QwenAiBridge({ port: 65533 })
   b.readPageState = async () => {
     if (state.notice) { b._quotaNotice = { ...parseQuotaNotice(state.notice), observedAt: Date.now() - maxAgeMs } }
     else b._quotaNotice = null
@@ -194,13 +194,13 @@ test('setThinking 复读：已是目标状态不点击；点击后变为目标�
   assert.ok(Date.now() - t0 >= 1300, '至少经过两次延迟复读才判未确认')
 })
 
-test('ask 按调用 thinking：显式 true/false 覆盖实例默认配置，完成结果保留 requested 与实际复核状态', async () => {
-  for (const [baseDefault, requested, expectedStart] of [[false, true, 'already-on'], [true, false, 'already-off'], [false, false, 'already-off'], [true, true, 'already-on']]) {
-    const b = new QwenAiBridge({ port: 65533, autoThinking: baseDefault })
+test('ask 强制深度思考：旧配置 autoThinking:false 或调用方传 thinking:false 都被忽略，一律请求 true 并报告 requested=true', async () => {
+  for (const [legacy, passed] of [[false, false], [true, false], [false, true], [undefined, undefined]]) {
+    const b = new QwenAiBridge({ port: 65533, ...(legacy === undefined ? {} : { autoThinking: legacy }) })
     const seen = []
     b.newChat = async () => true
     b.clearComposer = async () => { seen.push('clear') }
-    b.setThinking = async (on) => { seen.push(['thinking', on]); return on ? expectedStart : expectedStart }
+    b.setThinking = async (on) => { seen.push(['thinking', on]); return 'clicked-on' }
     b.type = async () => { seen.push('type') }
     b.resetUsage = async () => {}
     b.submit = async () => { seen.push('submit') }
@@ -209,12 +209,37 @@ test('ask 按调用 thinking：显式 true/false 覆盖实例默认配置，完�
     b.refreshQuota = async () => ({ used: 3, limit: 20, remaining: 17, exhausted: false, source: 'page_network' })
     b.isGenerating = async () => false
     b.readAnswer = async () => ({ count: 0, text: '' })
-    const r = await b.ask({ prompt: 'test', thinking: requested })
-    assert.ok(seen.some((x) => Array.isArray(x) && x[0] === 'thinking' && x[1] === requested), '应按本次请求设置思考开关')
-    assert.equal(r.thinkingRequested, requested)
-    assert.equal(r.thinking, expectedStart)
+    const r = await b.ask({ prompt: 'test', ...(passed === undefined ? {} : { thinking: passed }) })
+    assert.deepEqual(seen.filter((x) => Array.isArray(x)), [['thinking', true]], '无论旧配置或调用方传什么，都只能请求开启')
+    assert.ok(seen.indexOf('type') > seen.findIndex((x) => Array.isArray(x) && x[1] === true), '先确认开启再输入')
+    assert.equal(r.thinkingRequested, true)
+    assert.equal(r.thinking, 'clicked-on')
     assert.equal(r.quota.remaining, 17)
     assert.equal(r.status, 'completed')
+  }
+})
+
+test('ask 深度思考无法确认开启时失败关闭：unverified/no-button/error 等都不输入、不提交，返回 THINKING_NOT_ENABLED', async () => {
+  for (const status of ['unverified-on', 'no-button', 'error', 'already-off', 'clicked-off', 'unverified-off', 'skipped', '__throw__']) {
+    const b = new QwenAiBridge({ port: 65533 })
+    let typed = 0, submitted = 0, reset = 0
+    b.isGenerating = async () => false
+    b.newChat = async () => true
+    b.readAnswer = async () => ({ count: 0, text: '' })
+    b.clearComposer = async () => {}
+    b.setThinking = async () => { if (status === '__throw__') throw new Error('probe failed'); return status }
+    b.type = async () => { typed++ }
+    b.resetUsage = async () => { reset++ }
+    b.submit = async () => { submitted++ }
+    await assert.rejects(() => b.ask({ prompt: '必须开思考才提交' }), (e) => {
+      assert.equal(e.code, 'THINKING_NOT_ENABLED')
+      assert.equal(e.thinkingStatus, status === '__throw__' ? 'error' : status)
+      assert.match(e.message, /没有输入或提交问题/)
+      return true
+    })
+    assert.equal(typed, 0, status + ' 不得输入正文')
+    assert.equal(submitted, 0, status + ' 不得点击发送')
+    assert.equal(reset, 0, status + ' 不得重置本轮用量后假装开始')
   }
 })
 
@@ -235,7 +260,7 @@ function stubSendable(b) {
 }
 
 test('ask session=continue（newChat=false）：健康且有上一轮回答时原地提交，不导航不清页面历史', async () => {
-  const b = new QwenAiBridge({ port: 65533, autoThinking: false })
+  const b = new QwenAiBridge({ port: 65533 })
   const seen = stubSendable(b)
   let nav = 0
   b.newChat = async () => { nav++; return true }
@@ -252,13 +277,14 @@ test('ask session=continue（newChat=false）：健康且有上一轮回答时�
   assert.equal(seen.clear, 1)
   assert.equal(seen.type, 1)
   assert.equal(seen.submit, 1)
-  assert.deepEqual(seen.think, [false])
-  assert.equal(r.thinking, 'clicked-off')
+  assert.deepEqual(seen.think, [true], '即使旧调用方传 thinking:false，continue 也必须开启深度思考')
+  assert.equal(r.thinking, 'clicked-on')
+  assert.equal(r.thinkingRequested, true)
   assert.equal(r.quota.remaining, 4)
 })
 
 test('ask session=continue：空会话会拒绝且不刷新，不偷偷假装有上下文', async () => {
-  const b = new QwenAiBridge({ port: 65533, autoThinking: false })
+  const b = new QwenAiBridge({ port: 65533 })
   const seen = stubSendable(b)
   let ready = 0
   b.assertReadyForInput = async () => { ready++; return { editable: true, busy: false } }
@@ -270,7 +296,7 @@ test('ask session=continue：空会话会拒绝且不刷新，不偷偷假装有
 })
 
 test('ask session=continue：上轮页面仍是错误气泡/生成在途时拒绝，提示用 fresh 带已保存片段；不点击发送', async () => {
-  const b = new QwenAiBridge({ port: 65533, autoThinking: false })
+  const b = new QwenAiBridge({ port: 65533 })
   const seen = stubSendable(b)
   b.assertReadyForInput = async () => ({ editable: true, busy: false })
   b.isStreamActive = () => false
@@ -279,7 +305,7 @@ test('ask session=continue：上轮页面仍是错误气泡/生成在途时拒�
   await assert.rejects(() => b.ask({ prompt: '接着写', newChat: false }), (e) => e.code === 'PAGE_ERROR_STATE' && e.pageError?.code === 'SSE_TRANSPORT' && /session=fresh/.test(e.message))
   assert.deepEqual(seen, { clear: 0, type: 0, submit: 0, think: [] })
 
-  const c = new QwenAiBridge({ port: 65533, autoThinking: false })
+  const c = new QwenAiBridge({ port: 65533 })
   const seenC = stubSendable(c)
   c.assertReadyForInput = async () => ({ editable: true, busy: true })
   c.isStreamActive = () => true
@@ -315,7 +341,7 @@ test('assertReadyForInput：健康可编辑返回状态；额度耗尽专属错�
 })
 
 test('ask fresh：只读页面在导航完成后由 newChat 直接抛 COMPOSER_READONLY，不进入清空/注入/提交', async () => {
-  const b = new QwenAiBridge({ port: 65533, autoThinking: false })
+  const b = new QwenAiBridge({ port: 65533 })
   let touched = 0
   b.isGenerating = async () => false
   b.newChat = async () => { throw bridgeError('COMPOSER_READONLY', '输入框不可编辑') }
@@ -374,4 +400,70 @@ test('submit 预检：耗尽、只读、空输入、生成中、禁用按钮各�
   assert.equal(await attempt({ loading: true }, (e) => e.code === 'PAGE_NOT_READY'), 0)
   assert.equal(await attempt({}, (e) => e.code === 'SEND_DISABLED' && /输入框已有文字/.test(e.message), { btn: { x: 1, y: 2, disabled: true } }), 1, '只会做读取按钮的那次 evaluate，不会 click')
   assert.equal(await attempt({}, (e) => e.code === 'SEND_DISABLED', { btn: { x: 1, y: 2, disabled: true }, last: { used: 16, limit: 20, remaining: 4, exhausted: false, source: 'page_network' } }), 1)
+})
+
+// ---------- 新访客上下文选项与释放 ----------
+test('自动拉起 Chrome 与桌面快捷方式一致使用 --incognito --app=<url>，仍共用专用端口与 profile 目录', () => {
+  const args = chromeLaunchArgs({ port: 9336, profileDir: 'C:\\temp\\qw-profile', appMode: true, homeUrl: 'https://example.test/chat' })
+  assert.equal(args.filter((x) => x === '--incognito').length, 1, '--incognito 只能有一个且必须存在')
+  assert.ok(args.includes('--remote-debugging-port=9336'))
+  assert.ok(args.includes('--user-data-dir=C:\\temp\\qw-profile'))
+  assert.ok(args.includes('--app=https://example.test/chat'))
+  assert.equal(args.at(-1), '--app=https://example.test/chat')
+  for (const flag of ['--no-first-run', '--no-default-browser-check', '--disable-background-timer-throttling']) assert.ok(args.includes(flag))
+  const plain = chromeLaunchArgs({ port: 9337, profileDir: 'D:\\x', appMode: false, homeUrl: 'https://example.test/plain' })
+  assert.equal(plain.filter((x) => x === '--incognito').length, 1)
+  assert.equal(plain.at(-1), 'https://example.test/plain', '非 app 模式保留普通网址参数且仍为无痕')
+  const src = fs.readFileSync(new URL('../lib/bridge.mjs', import.meta.url), 'utf8')
+  assert.match(src, /const args = chromeLaunchArgs\(\{/)
+  assert.match(src, /请手动启动（无痕模式）[\s\S]*?--incognito --user-data-dir=/)
+})
+
+test('newVisitor 默认关闭；隔离模式关闭时显式释放临时浏览器上下文，并关闭页面/浏览器两条连接', async () => {
+  const normal = new QwenAiBridge()
+  assert.equal(normal.newVisitor, false)
+  assert.equal(normal.visitorContext, null)
+  assert.equal(normal._browserSession, null)
+  const iso = new QwenAiBridge({ newVisitor: true })
+  assert.equal(iso.newVisitor, true)
+  let pageClosed = 0
+  iso.session = { close() { pageClosed++ } }
+  iso.visitorContext = 'isolated'
+  let disposed = null
+  let browserClosed = 0
+  iso._browserContextId = 'ctx-fresh-test'
+  iso._browserSession = {
+    send(method, params) { assert.equal(method, 'Target.disposeBrowserContext'); disposed = params.browserContextId; return Promise.resolve({}) },
+    close() { browserClosed++ },
+  }
+  iso.close()
+  await sleep(0)
+  assert.equal(pageClosed, 1)
+  assert.equal(disposed, 'ctx-fresh-test')
+  assert.equal(browserClosed, 1)
+  assert.equal(iso._browserContextId, null)
+  assert.equal(iso._browserSession, null)
+  assert.equal(iso.session, null)
+  iso.close()
+  await sleep(0)
+  assert.equal(browserClosed, 1, '重复 close 不得重复释放')
+
+  const failing = new QwenAiBridge({ newVisitor: true })
+  let rescuedClose = 0
+  failing._browserContextId = 'ctx-already-gone'
+  failing._browserSession = { send() { return Promise.reject(new Error('context gone')) }, close() { rescuedClose++ } }
+  failing.close()
+  await sleep(0)
+  assert.equal(rescuedClose, 1, '释放命令失败时仍要关闭浏览器连接触发 disposeOnDetach')
+})
+
+test('额度耗尽错误明确本次未提交，并指向 new_visitor:true 而不是让用户只等待或反复重试原访客', () => {
+  const b = new QwenAiBridge()
+  const e = b.quotaError({ used: 20, limit: 20, remaining: 0, exhausted: true, source: 'page_network' })
+  assert.equal(e.code, 'VISITOR_QUOTA_EXHAUSTED')
+  assert.match(e.message, /本次没有提交；不要在这个已耗尽的访客上下文里重试/)
+  assert.match(e.message, /显式使用 new_visitor:true 开一个全新隔离访客上下文/)
+  assert.match(e.message, /新访客从 0 计次/)
+  assert.match(e.message, /也可由用户登录/)
+  assert.doesNotMatch(e.message, /绕过额度/)
 })

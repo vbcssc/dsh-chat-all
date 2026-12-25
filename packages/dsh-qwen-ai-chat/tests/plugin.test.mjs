@@ -33,15 +33,15 @@ test('resolveConfig 给出可用默认值', () => {
   assert.equal(c.timeoutMs, 180000)
   assert.equal(c.autoLaunch, true)
   assert.equal(c.appMode, true)
-  assert.equal(c.autoThinking, false)
+  assert.equal('autoThinking' in c, false, '不再暴露可关闭深度思考的配置项')
   assert.equal(c.saveDir, DEFAULT_CHECKPOINT_DIR)
   assert.match(c.saveDir, /qwen-ai-chat[\\/]checkpoints$/)
 })
 
-test('autoThinking 默认关，可以显式打开（单次调用还可用 thinking 覆盖）', () => {
-  assert.equal(resolveConfig({}).autoThinking, false)
-  assert.equal(resolveConfig({ autoThinking: true }).autoThinking, true)
-  assert.equal(resolveConfig({ autoThinking: false }).autoThinking, false)
+test('resolveConfig 不再提供 autoThinking 开关：旧配置传 true/false 都被忽略，深度思考始终强制开启', () => {
+  assert.equal(resolveConfig({}).autoThinking, undefined)
+  assert.equal(resolveConfig({ autoThinking: true }).autoThinking, undefined)
+  assert.equal(resolveConfig({ autoThinking: false }).autoThinking, undefined)
 })
 
 test('resolveConfig 接受覆盖，并拒绝无效数值', () => {
@@ -432,7 +432,7 @@ test('waitAnswer 到期时页面空闲且没有正文：如实报没有回答，
 })
 
 test('ask 带 onGenerating：预算到期只回调仍在生成，同一轮继续到完整正文且保留 usage', async () => {
-  const b = new QwenAiBridge({ port: 65533, autoThinking: false })
+  const b = new QwenAiBridge({ port: 65533 })
   let state = 'idle'
   let submittedAt = 0
   b.newChat = async () => true
@@ -444,7 +444,7 @@ test('ask 带 onGenerating：预算到期只回调仍在生成，同一轮继续
     return { count: 1, text: '正在输出的半截正文，以及后面的完整 END' }
   }
   b.clearComposer = async () => {}
-  b.setThinking = async () => 'already'
+  b.setThinking = async () => 'already-on'
   b.type = async () => {}
   b.resetUsage = async () => {}
   b.readUsage = async () => (state === 'done' ? { inputTokens: 73, outputTokens: 14, totalTokens: 87, percent: 0.0087 } : null)
@@ -473,14 +473,14 @@ test('ask 带 onGenerating：预算到期只回调仍在生成，同一轮继续
 })
 
 test('ask 不带 onGenerating：到期直接返回 generating，不带半截 answer 或 truncated', async () => {
-  const b = new QwenAiBridge({ port: 65533, autoThinking: true })
+  const b = new QwenAiBridge({ port: 65533 })
   let state = 'idle'
   b.newChat = async () => true
   b.isGenerating = async () => state === 'generating'
   b.isStreamActive = () => false
   b.readAnswer = async () => (state === 'idle' ? { count: 0, text: '' } : { count: 1, text: '半截正文' })
   b.clearComposer = async () => {}
-  b.setThinking = async () => 'already'
+  b.setThinking = async () => 'already-on'
   b.type = async () => {}
   b.resetUsage = async () => {}
   b.readUsage = async () => null
@@ -490,7 +490,7 @@ test('ask 不带 onGenerating：到期直接返回 generating，不带半截 ans
   assert.equal(r.partialChars, 4)
   assert.equal('answer' in r, false)
   assert.equal('truncated' in r, false)
-  assert.equal(r.thinking, 'already')
+  assert.equal(r.thinking, 'already-on')
 })
 
 test('ask 发现页面上有本进程不知道的生成时拒绝 newChat，避免覆盖原回答', async () => {
@@ -614,7 +614,8 @@ function rawCompleted(jobId, answer = '最终完整回答，收尾 END。') {
     files: ['/abs/a.c'],
     injected_bytes: 12,
     message_chars: 34,
-    thinking: 'already',
+    thinking: 'already-on',
+    thinking_requested: true,
     usage: { inputTokens: 73, outputTokens: 14, totalTokens: 87, contextWindow: 1000000, percent: 0.0087, progress: 0.000087 },
   }
 }
@@ -622,7 +623,7 @@ function rawCompleted(jobId, answer = '最终完整回答，收尾 END。') {
 function makeChatHost(collector, extraHooks = {}, configOverride = {}) {
   const ctx = fakeCtx()
   const stopped = []
-  apply(ctx, { timeoutMs: 180000, autoThinking: false, ...configOverride }, {
+  apply(ctx, { timeoutMs: 180000, ...configOverride }, {
     runScript: collector.runScript,
     getRuntime: () => ({ file: 'fake-node-not-spawned', env: {} }),
     stopGenerating: async (job) => { stopped.push(job.id); if (extraHooks.onStop) await extraHooks.onStop(job) },
@@ -699,7 +700,7 @@ test('job_id 续取：未完成重复返回同一句柄；完成后给全文和�
   assert.equal(final.answer, '最终完整回答，收尾 END。')
   assert.equal(final.seconds, 312.8)
   assert.equal(final.truncated, false)
-  assert.equal(final.thinking, 'already')
+  assert.equal(final.thinking, 'already-on')
   assert.deepEqual(final.files, ['/abs/a.c'])
   assert.equal(final.injected_bytes, 12)
   assert.equal(final.message_chars, 34)
@@ -780,7 +781,7 @@ test('首次子进程尚未交出 generating 时并发新 prompt 被拒；原调
   const ctx = fakeCtx()
   let release
   let calls = 0
-  apply(ctx, { timeoutMs: 180000, autoThinking: false }, {
+  apply(ctx, { timeoutMs: 180000 }, {
     getRuntime: () => ({ file: 'fake-node-not-spawned', env: {} }),
     runScript: async () => { calls++; return await new Promise((r) => { release = r }) },
   })
@@ -856,7 +857,7 @@ test('tools/chat.mjs 在读完 stdin 最终配置之后才构造桥接，自定�
   const parseStdin = src.indexOf('if (opts.stdinJson)')
   const construct = src.indexOf('bridge = new QwenAiBridge({')
   assert.ok(parseStdin > 0 && construct > parseStdin)
-  for (const field of ['j.jobId', 'j.prompt', 'j.files', 'j.timeoutMs', 'j.cdpPort', 'j.profileDir', 'j.autoThinking', 'j.session', 'j.autoLaunch', 'j.appMode', 'j.homeUrl']) {
+  for (const field of ['j.jobId', 'j.prompt', 'j.files', 'j.timeoutMs', 'j.cdpPort', 'j.profileDir', 'j.session', 'j.newVisitor', 'j.autoLaunch', 'j.appMode', 'j.homeUrl']) {
     const assign = src.indexOf(field, parseStdin)
     assert.ok(assign > parseStdin && assign < construct, `${field} 必须在构造桥接前写入最终 opts`)
   }
@@ -1233,7 +1234,7 @@ test('waitAnswer 确认稳定完成后，把完整最终正文写成 completed �
 
 test('ask 带快照：预算到期回调含实时落盘信息，同一进程继续收集后磁盘写入完整终稿', async (t) => {
   const cp = new AnswerCheckpoint({ dir: checkpointDir(t), jobId: 'job-ask-live-save' })
-  const b = new QwenAiBridge({ port: 65533, autoThinking: false })
+  const b = new QwenAiBridge({ port: 65533 })
   let state = 'idle'
   b.newChat = async () => true
   b.isGenerating = async () => state === 'generating'
@@ -1246,7 +1247,7 @@ test('ask 带快照：预算到期回调含实时落盘信息，同一进程继�
     return { count: 1, text: final }
   }
   b.clearComposer = async () => {}
-  b.setThinking = async () => 'already'
+  b.setThinking = async () => 'already-on'
   b.type = async () => {}
   b.resetUsage = async () => {}
   b.readUsage = async () => (state === 'done' ? { inputTokens: 73, outputTokens: 14, totalTokens: 87, percent: 0.0087 } : null)
@@ -1474,7 +1475,7 @@ test('首次事件就是失败也保留 saved_path、错误码与 RequestId，�
   const partial = '网络出错前只收到这一小段正文。'
   const ctx = fakeCtx()
   let seenPayload = null
-  apply(ctx, { timeoutMs: 180000, autoThinking: false, saveDir: dir }, {
+  apply(ctx, { timeoutMs: 180000, saveDir: dir }, {
     getRuntime: () => ({ file: 'fake-node-not-spawned', env: {} }),
     runScript: async (_runtime, payload) => {
       seenPayload = payload
@@ -1606,7 +1607,7 @@ test('续取未有终稿时返回实时 partial_chars 与 saved_chars；未完�
   let stageRef = null
   let spawns = 0
   const ctx = fakeCtx()
-  apply(ctx, { timeoutMs: 180000, autoThinking: false }, {
+  apply(ctx, { timeoutMs: 180000 }, {
     getRuntime: () => ({ file: process.execPath, env: process.env }),
     runScript: async (runtime, payload, opts) => {
       spawns++
@@ -1665,7 +1666,7 @@ test('真实 tools/chat.mjs 失败分支能上报 checkpoint 字段：savedField
   // 宿主只能拿到 Node 堆栈，真实的错误码、RequestId、已保存正文路径全都丢了。这里必须执行真正 CLI，而不是夹具。
   const dir = checkpointDir(t)
   const script = fileURLToPath(new URL('../tools/chat.mjs', import.meta.url))
-  const payload = { jobId: 'job-real-cli-failure', prompt: '测试真实失败分支', cdpPort: 1, profileDir: path.join(dir, 'profile'), saveDir: dir, autoLaunch: false, autoThinking: false, appMode: false, timeoutMs: 500 }
+  const payload = { jobId: 'job-real-cli-failure', prompt: '测试真实失败分支', cdpPort: 1, profileDir: path.join(dir, 'profile'), saveDir: dir, autoLaunch: false, appMode: false, timeoutMs: 500 }
   const run = spawnSync(process.execPath, [script, '--stdin-stream-json'], { input: JSON.stringify(payload), encoding: 'utf8', timeout: 8000, windowsHide: true })
   assert.equal(run.status, 1, '收集进程应以失败退出码结束，而不是异常崩溃')
   assert.equal(run.signal, null)

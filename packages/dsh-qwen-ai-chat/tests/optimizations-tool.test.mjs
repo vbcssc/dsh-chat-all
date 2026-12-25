@@ -21,7 +21,7 @@ function completedRaw(payload, extra = {}) {
   return {
     type: 'result', jobId: payload.jobId, ok: true, status: 'completed', answer: '完整回答 END。', seconds: 12.5, truncated: false,
     injected_bytes: 17, message_chars: 22, files: [],
-    thinking: payload.autoThinking ? 'clicked-on' : 'already-off', thinking_requested: payload.autoThinking,
+    thinking: 'clicked-on', thinking_requested: true,
     usage: { inputTokens: 73, outputTokens: 14, totalTokens: 87, contextWindow: 1000000, percent: 0.0087, progress: 0.000087 },
     ...extra,
   }
@@ -53,7 +53,7 @@ function makeHost(collector, config = {}) {
   return ctx.registered.find((t) => t.name === 'qwen_ai_chat')
 }
 
-test('工具 schema 声明 session/thinking、heartbeat/quota；status 也声明 quota 与页面健康字段', () => {
+test('工具 schema 声明 session/new_visitor、heartbeat/quota；thinking 不再是输入参数，status 声明 quota 与页面健康字段', () => {
   const ctx = fakeCtx()
   apply(ctx, {})
   const chat = ctx.registered.find((t) => t.name === 'qwen_ai_chat')
@@ -65,65 +65,146 @@ test('工具 schema 声明 session/thinking、heartbeat/quota；status 也声明
   assert.ok(p.heartbeat.properties.phase.enum.includes('awaiting-output'))
   assert.equal(p.quota.type, 'object')
   for (const k of ['used', 'limit', 'remaining', 'exhausted', 'source']) assert.ok(p.quota.properties[k], 'quota缺字段 ' + k)
-  assert.equal(chat.parameters.properties.thinking.type, 'boolean')
+  assert.equal(chat.parameters.properties.thinking, undefined, '模型不能再选择思考模式')
+  assert.equal(chat.parameters.properties.autoThinking, undefined)
+  assert.equal(chat.parameters.properties.new_visitor.type, 'boolean')
   assert.deepEqual(chat.parameters.properties.session.enum, ['fresh', 'continue'])
   assert.equal(typeof chat.output.render, 'function')
   const s = status.output.schema.properties
   for (const k of ['quota', 'pageReady', 'composerEditable', 'generating', 'pageNotice']) assert.ok(s[k], 'status缺字段 ' + k)
 })
 
-test('工具说明讲清默认 fresh、显式 continue、默认关闭深度思考、额度不自动重试和心跳含义', () => {
+test('工具说明讲清默认 fresh、显式 continue、每次强制深度思考且无关闭参数、旧访客耗尽不重试和心跳含义', () => {
   const desc = makeHost(makeCollector()).description
   assert.match(desc, /默认 session=fresh/)
   assert.match(desc, /session=continue/)
-  assert.match(desc, /当前默认 false/)
-  assert.match(desc, /thinking_requested.*复核状态/s)
+  assert.match(desc, /每次新提问都强制开启页面的「深度思考」，不提供关闭开关，也不由模型按任务选择/)
+  assert.match(desc, /thinking 已不是参数，不要传/)
+  assert.match(desc, /只有确认 already-on 或 clicked-on 才会输入和发送/)
+  assert.match(desc, /THINKING_NOT_ENABLED/)
+  assert.match(desc, /thinking_requested 恒为 true.*thinking 是实际复核状态/s)
   assert.match(desc, /VISITOR_QUOTA_EXHAUSTED/)
-  assert.match(desc, /不要自动重试/)
+  assert.match(desc, /不要在这个已耗尽的访客上下文里继续重试/)
   assert.match(desc, /awaiting-output.*深度思考/s)
   assert.match(desc, /不含隐藏思考文本/)
 })
 
-test('工具层逐次 thinking 与 session：默认 off/fresh，显式覆盖，配置 true 也可被单次 false 覆盖；结果报告 requested+实际状态', async () => {
+test('额度耗尽描述写明下一步：用 new_visitor:true 新开隔离访客上下文继续，不重试旧上下文、不把它说成旧访客恢复', () => {
+  const desc = makeHost(makeCollector()).description
+  const start = desc.indexOf('遇到额度耗尽时')
+  assert.ok(start > 0, '描述必须有独立的额度耗尽行动指引')
+  const tail = desc.slice(start)
+  const end = tail.indexOf('\n\n')
+  const section = end >= 0 ? tail.slice(0, end) : tail
+  assert.match(section, /quota\.exhausted=true.*VISITOR_QUOTA_EXHAUSTED/s)
+  assert.match(section, /不要在这个已耗尽的访客上下文里继续重试/)
+  assert.match(section, /同一个 cna 的额度不会因换措辞、普通刷新、只切出口节点或地区/)
+  for (const variant of ['session', 'timeout_ms', 'files']) assert.match(section, new RegExp(variant), '要说明改 ' + variant + ' 也不会重置额度')
+  assert.match(section, /不要清原持久配置的 Cookie 或修改 profileDir/)
+  assert.match(section, /下一步显式传 new_visitor:true 新开一个隔离访客上下文，再重新提交原问题/)
+  assert.match(section, /同一个 Chrome 进程里只隔离浏览器存储/)
+  assert.match(section, /新的 cna 和辅助标识/)
+  assert.match(section, /used=0、limit=20、remaining=20/)
+  assert.match(section, /原持久配置仍保留自己的 cna 和已用次数/)
+  assert.match(section, /空白会话且只属于本轮/)
+  assert.match(section, /必须用默认 session=fresh.*不能同时传 session=continue、job_id 或 cancel_job_id/s)
+  assert.match(section, /本次在该上下文里提交前被拦截，没有发出、没有被千问回答，也没有新增消耗/)
+  assert.match(section, /若用户仍要你完成这个问题，就直接用 new_visitor:true 重提原问题/)
+  assert.match(section, /新的隔离访客上下文、不是原访客额度恢复/)
+  assert.match(section, /无需等原访客额度回来，也不必先登录/)
+  assert.match(section, /只报告工具实际给出的 error 和 quota/)
+  assert.match(section, /缺的字段说未知，不猜额度或恢复时间/)
+  assert.match(section, /每次 new_visitor:true 都新建另一份访客身份和独立额度，新上下文也不是把原访客重置或把它的旧对话搬过去/)
+  assert.match(section, /不要无休止循环创建上下文刷次数/)
+  assert.match(section, /不要反复调用 status 轮询等原访客恢复/)
+  assert.match(section, /completed 的 answer 是已拿到的完整回答，正常交付/)
+  assert.match(section, /generating 只用同一 job_id 续取完这一轮（不传 new_visitor，不另发新问题）/)
+  assert.match(section, /其他 error_code 的失败仍按真实错误处理并保留 saved_path（它只是部分正文，不是完整 answer）/)
+  assert.match(section, /若同时额度耗尽而要续写，下一步用 new_visitor:true 开新访客上下文并把原要求及已保存正文一并作为上下文/)
+})
+
+test('工具层按次透传 new_visitor：默认 false，true 随同 prompt/session=fresh 发给子进程，不携带任何思考开关；非法值或混用被拒绝且不启动', async () => {
   const c = makeCollector()
-  c.extra = { quota: { used: 16, limit: 20, remaining: 4, exhausted: false, source: 'page_network' } }
-  c.raw = (payload) => completedRaw(payload, { quota: { used: 16, limit: 20, remaining: 4, exhausted: false, source: 'page_network' } })
   const chat = makeHost(c)
-  const r1 = await chat.execute({ prompt: '复杂推理', thinking: true, session: 'continue' }, {})
-  assert.equal(c.calls[0].payload.autoThinking, true)
+  const r0 = await chat.execute({ prompt: '原访客先问' }, {})
+  assert.equal(c.calls[0].payload.newVisitor, false)
+  assert.equal(r0.ok, true)
+  assert.equal('autoThinking' in c.calls[0].payload, false, '子进程协议不再携带思考开关')
+  const r1 = await chat.execute({ prompt: '换新访客继续原问题', new_visitor: true }, {})
+  assert.equal(c.calls[1].payload.newVisitor, true)
+  assert.equal(c.calls[1].payload.session, 'fresh')
+  assert.equal('autoThinking' in c.calls[1].payload, false)
+  assert.equal(r1.ok, true)
+  assert.equal(r1.thinking_requested, true)
+  assert.equal(r1.thinking, 'clicked-on')
+  const before = c.calls.length
+  await assert.rejects(() => chat.execute({ prompt: 'x', new_visitor: 'true' }), /new_visitor 必须是布尔值/)
+  await assert.rejects(() => chat.execute({ prompt: 'x', new_visitor: true, session: 'continue' }), /new_visitor 创建的是全新空白访客上下文，不能与 session=continue 同用/)
+  await assert.rejects(() => chat.execute({ job_id: 'qwen-old', new_visitor: true }), /只用于带 prompt/)
+  await assert.rejects(() => chat.execute({ cancel_job_id: 'qwen-old', new_visitor: false }), /只用于带 prompt/)
+  assert.equal(c.calls.length, before)
+  assert.equal(chat.parameters.properties.new_visitor.type, 'boolean')
+  assert.match(chat.parameters.properties.new_visitor.description, /used=0、limit=20、remaining=20/)
+})
+
+test('工具层强制深度思考且 session 逐次：旧配置 autoThinking:false 被忽略，不向子进程传开关，结果 requested 恒 true 并展示实际复核状态', async () => {
+  const c = makeCollector()
+  c.raw = (payload) => completedRaw(payload, { quota: { used: 16, limit: 20, remaining: 4, exhausted: false, source: 'page_network' } })
+  const chat = makeHost(c, { autoThinking: false })
+  const r1 = await chat.execute({ prompt: '复杂推理', session: 'continue' }, {})
   assert.equal(c.calls[0].payload.session, 'continue')
+  assert.equal('autoThinking' in c.calls[0].payload, false)
   assert.equal(r1.ok, true)
   assert.equal(r1.thinking_requested, true)
   assert.equal(r1.thinking, 'clicked-on')
   assert.deepEqual(r1.quota, { used: 16, limit: 20, remaining: 4, exhausted: false, source: 'page_network' })
   const r2 = await chat.execute({ prompt: '普通改写' }, {})
-  assert.equal(c.calls[1].payload.autoThinking, false)
   assert.equal(c.calls[1].payload.session, 'fresh')
-  assert.equal(r2.thinking_requested, false)
-  assert.equal(r2.thinking, 'already-off')
+  assert.equal('autoThinking' in c.calls[1].payload, false)
+  assert.equal(r2.thinking_requested, true)
+  assert.equal(r2.thinking, 'clicked-on')
   const text2 = chat.output.render({}, r2)[0].text
-  assert.match(text2, /深度思考 请求关 → already-off/)
+  assert.match(text2, /深度思考 强制开启 → clicked-on/)
   assert.match(text2, /访客额度剩 4 次（已用 16 \/ 20）.*避免无谓重试/)
   assert.match(text2, /完整回答 END/)
 
   const c2 = makeCollector()
-  const chat2 = makeHost(c2, { autoThinking: true })
-  const r3 = await chat2.execute({ prompt: '省略取配置' }, {})
-  assert.equal(c2.calls[0].payload.autoThinking, true)
+  c2.raw = (payload) => completedRaw(payload, { thinking: 'already-on' })
+  const chat2 = makeHost(c2, { autoThinking: false })
+  const r3 = await chat2.execute({ prompt: '页面本来就开着' }, {})
   assert.equal(c2.calls[0].payload.session, 'fresh')
+  assert.equal('autoThinking' in c2.calls[0].payload, false)
   assert.equal(r3.thinking_requested, true)
-  const r4 = await chat2.execute({ prompt: '单次关掉', thinking: false }, {})
-  assert.equal(c2.calls[1].payload.autoThinking, false)
-  assert.equal(r4.thinking_requested, false)
+  assert.equal(r3.thinking, 'already-on')
+  assert.match(chat2.output.render({}, r3)[0].text, /深度思考 强制开启 → already-on/)
 })
 
-test('工具层拒绝非法 thinking/session 及与 job_id 混用，不启动子进程', async () => {
+test('工具层保留 THINKING_NOT_ENABLED 失败与未确认状态：不把 unverified-on 渲染成已开启，也不降级成普通回答', async () => {
+  const c = makeCollector('failed')
+  c.raw = (payload) => ({ type: 'result', jobId: payload.jobId, ok: false, status: 'failed', error: '未能确认千问页面已开启「深度思考」（复核状态：unverified-on）；本次没有输入或提交问题。', error_code: 'THINKING_NOT_ENABLED', thinking: 'unverified-on', quota: { used: 16, limit: 20, remaining: 4, exhausted: false, source: 'page_network' } })
+  const chat = makeHost(c)
+  const r = await chat.execute({ prompt: '需要深度思考的问题' }, {})
+  assert.equal(r.ok, false)
+  assert.equal(r.status, 'failed')
+  assert.equal(r.error_code, 'THINKING_NOT_ENABLED')
+  assert.equal(r.thinking, 'unverified-on')
+  assert.equal(r.thinking_requested, undefined, '未提交的失败不伪造 requested=true 的完成结果')
+  assert.equal('autoThinking' in c.calls[0].payload, false)
+  const txt = chat.output.render({}, r)[0].text
+  assert.match(txt, /错误码：THINKING_NOT_ENABLED/)
+  assert.match(txt, /没有输入或提交问题/)
+  assert.doesNotMatch(txt, /强制开启 →/)
+})
+
+test('工具层拒绝已移除的 thinking 参数、非法 session 及与 job_id 混用，不启动子进程', async () => {
   const c = makeCollector()
   const chat = makeHost(c)
-  await assert.rejects(() => chat.execute({ prompt: 'x', thinking: 'yes' }), /thinking 必须是布尔值/)
+  for (const val of [true, false, 'yes', null]) {
+    await assert.rejects(() => chat.execute({ prompt: 'x', thinking: val }), /thinking 已移除：qwen_ai_chat 每次提问都强制开启深度思考，不接受调用方选择或关闭/)
+  }
   await assert.rejects(() => chat.execute({ prompt: 'x', session: 'same' }), /session 只能是 fresh 或 continue/)
   await assert.rejects(() => chat.execute({ job_id: 'qwen-old', session: 'fresh' }), /只用于带 prompt/)
-  await assert.rejects(() => chat.execute({ cancel_job_id: 'qwen-old', thinking: true }), /只用于带 prompt/)
+  await assert.rejects(() => chat.execute({ cancel_job_id: 'qwen-old', session: 'fresh' }), /只用于带 prompt/)
   assert.equal(c.calls.length, 0)
 })
 
@@ -147,7 +228,7 @@ test('generating 输出与渲染带心跳/额度：等待首段正文不被误�
   assert.doesNotMatch(txt, /must not leak/)
 })
 
-test('失败输出保留插件专属 error_code、真实额度和建议；额度耗尽明确本次未提交、不自动重试或绕额度', async () => {
+test('失败输出保留插件专属 error_code、真实额度和建议；额度耗尽说明本次未发出并指向 new_visitor 新访客', async () => {
   const c = makeCollector('failed')
   c.raw = (payload) => ({
     type: 'result', jobId: payload.jobId, ok: false, status: 'failed', error: '千问访客体验次数已用完（已用 20 / 20）。',
@@ -163,8 +244,10 @@ test('失败输出保留插件专属 error_code、真实额度和建议；额度
   const txt = chat.output.render({}, r)[0].text
   assert.match(txt, /错误码：VISITOR_QUOTA_EXHAUSTED/)
   assert.match(txt, /访客额度已用完（已用 20 \/ 20）/)
-  assert.match(txt, /本次未提交问题，未消耗新的体验次数/)
-  assert.match(txt, /不要自动重试、换节点或更换访客身份来绕过额度/)
+  assert.match(txt, /本次在当前访客上下文提交前被拦截：问题没有发出、没有被回答，也没有新增消耗/)
+  assert.match(txt, /不要在原上下文反复重试/)
+  assert.match(txt, /要继续可显式使用 new_visitor:true 新开隔离访客上下文重提原问题（新访客从 0 计次）/)
+  assert.match(txt, /原访客额度不会恢复；也可由用户登录/)
 
   const c2 = makeCollector('failed')
   c2.raw = (payload) => ({ type: 'result', jobId: payload.jobId, ok: false, status: 'failed', error: '输入框当前不可编辑', error_code: 'COMPOSER_READONLY', quota: { remaining: 4, source: 'page_notice' }, heartbeat: { phase: 'awaiting-submit', streamActive: false, sseBytes: 0, idleMs: 12 } })
@@ -205,7 +288,7 @@ test('runScript 把同一后台任务的后续 generating 心跳/额度写回已
     "const emit = (o) => console.log(JSON.stringify(o))",
     "emit({type:'generating',jobId:p.jobId,partialChars:0,seconds:1,saved_path:'/virtual/job.md',saved_chars:0,heartbeat:{phase:'awaiting-output',streamActive:true,sseBytes:512,idleMs:800},quota:{used:16,limit:20,remaining:4,exhausted:false,source:'page_network'}})",
     "setTimeout(() => emit({type:'generating',jobId:p.jobId,partialChars:12,seconds:2,saved_path:'/virtual/job.md',saved_chars:12,heartbeat:{phase:'writing',streamActive:true,sseBytes:2048,idleMs:5},quota:{used:14,limit:20,remaining:6,exhausted:false,source:'page_network'}}), 30)",
-    "setTimeout(() => emit({type:'result',jobId:p.jobId,ok:true,status:'completed',answer:'done',thinking:'clicked-off',thinking_requested:false,quota:{used:15,limit:20,remaining:5,exhausted:false,source:'page_network'},usage:{inputTokens:1,outputTokens:1,totalTokens:2}}), 65)",
+    "setTimeout(() => emit({type:'result',jobId:p.jobId,ok:true,status:'completed',answer:'done',thinking:'clicked-on',thinking_requested:true,quota:{used:15,limit:20,remaining:5,exhausted:false,source:'page_network'},usage:{inputTokens:1,outputTokens:1,totalTokens:2}}), 65)",
   ]
   fs.writeFileSync(fixture, lines.join('\n'))
   const stage = await runScript({ file: process.execPath, env: process.env }, { jobId: 'opt-heart-1', prompt: 'x' }, { timeoutMs: 1000 }, fixture)
@@ -220,23 +303,31 @@ test('runScript 把同一后台任务的后续 generating 心跳/额度写回已
   const raw = await stage.done
   assert.equal(raw.ok, true)
   assert.equal(raw.answer, 'done')
-  assert.equal(raw.thinking_requested, false)
-  assert.equal(raw.thinking, 'clicked-off')
+  assert.equal(raw.thinking_requested, true)
+  assert.equal(raw.thinking, 'clicked-on')
   assert.equal(raw.quota.remaining, 5)
 })
 
-test('tools/chat.mjs 的帮助列出 --thinking/--session；非法枚举在连接 Chrome 之前以用法错误退出', () => {
+test('tools/chat.mjs 不再提供 --thinking，帮助列出 --session/--new-visitor；旧开关与非法枚举在连接 Chrome 之前被拒绝', () => {
   const help = spawnSync(process.execPath, [CHAT, '--help'], { encoding: 'utf8' })
   assert.equal(help.status, 0)
-  assert.match(help.stdout, /--thinking <on\|off>/)
+  assert.doesNotMatch(help.stdout, /--thinking/)
   assert.match(help.stdout, /--session <模式>/)
-  const badThink = spawnSync(process.execPath, [CHAT, '--thinking', 'maybe'], { encoding: 'utf8' })
-  assert.equal(badThink.status, 2)
-  assert.match(badThink.stderr, /只接受 on\/off/)
+  assert.match(help.stdout, /--new-visitor/)
+  const removedThink = spawnSync(process.execPath, [CHAT, '--thinking', 'off'], { encoding: 'utf8' })
+  assert.equal(removedThink.status, 2)
+  assert.match(removedThink.stderr, /未知参数/)
   const badSess = spawnSync(process.execPath, [CHAT, '--session', 'same'], { encoding: 'utf8' })
   assert.equal(badSess.status, 2)
   assert.match(badSess.stderr, /只接受 fresh 或 continue/)
+  const badVisitor = spawnSync(process.execPath, [CHAT, '--stdin-json'], { input: JSON.stringify({ prompt: 'x', newVisitor: 'yes', autoLaunch: false, cdpPort: 65533 }), encoding: 'utf8' })
+  assert.equal(badVisitor.status, 1)
+  assert.match(badVisitor.stdout + badVisitor.stderr, /newVisitor 必须是布尔值/)
+  const mixed = spawnSync(process.execPath, [CHAT, '--prompt', 'x', '--new-visitor', '--session', 'continue', '--cdp', '65533'], { encoding: 'utf8' })
+  assert.equal(mixed.status, 1)
+  assert.match(mixed.stdout + mixed.stderr, /不能与 session=continue 同用/)
   const src = fs.readFileSync(CHAT, 'utf8')
+  assert.doesNotMatch(src, /autoThinking|--thinking/, 'CLI 与 stdin 都不再接受思考模式开关')
   const timerAt = src.indexOf('progressTimer = setInterval')
   const refreshAt = src.indexOf('await bridge.refreshQuota().catch', timerAt)
   const guardAt = src.indexOf('if (!progressTimer) return', refreshAt)
@@ -248,9 +339,10 @@ test('tools/chat.mjs 的帮助列出 --thinking/--session；非法枚举在连�
   assert.ok(src.indexOf('heartbeat: failureHeartbeat', catchAt) > catchAt, '失败结果必须保留最后的只读心跳')
 })
 
-test('随包发布的 cordis.patch.yml 也默认关闭深度思考，避免装配层把代码默认值覆盖回开', () => {
+test('随包发布的 cordis.patch.yml 不再关闭深度思考，并注明强制开启、旧 autoThinking 键被忽略', () => {
   const yml = fs.readFileSync(path.join(HERE, '..', 'cordis.patch.yml'), 'utf8')
-  assert.match(yml, /\n\s+autoThinking: false(?:\s|$)/)
-  assert.doesNotMatch(yml, /\n\s+autoThinking: true(?:\s|$)/)
-  assert.match(yml, /thinking: true.*实际状态以结果中的 thinking 为准/)
+  assert.doesNotMatch(yml, /autoThinking:\s*false/)
+  assert.match(yml, /深度思考已强制开启/)
+  assert.match(yml, /忽略.*autoThinking|autoThinking.*忽略/s)
+  assert.match(yml, /实际状态以结果中的 thinking 为准/)
 })
