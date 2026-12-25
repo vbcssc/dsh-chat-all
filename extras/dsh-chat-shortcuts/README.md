@@ -4,7 +4,7 @@
 
 ## 为什么不能直接拷 .lnk
 
-本机桌面上七个 chat 快捷方式分两类：五个自建 Chrome 包装、两个客户端安装器建的。
+本机桌面上八个 chat 快捷方式分两类：六个自建 Chrome 包装、两个客户端安装器建的。
 
 | 快捷方式 | 类型 | 指向 |
 |---|---|---|
@@ -13,10 +13,11 @@
 | MiniMax Code | 同上 | 端口 9335，`chrome-profile-minimax` |
 | Qwen4-Max | 同上 | 端口 9336，`chrome-profile-qwplatform` |
 | ima 网页版 | 自建 Chrome `--app` 包装 | `chrome.exe`，端口 9339，`chrome-profile-ima` |
+| 智谱清言 | 自建 Chrome `--app` 包装 | `chrome.exe`，端口 9340，`chrome-profile-chatglm` |
 | 豆包 | 客户端安装器建的 | `E:\software\Doubao\Doubao.exe` |
 | ima（官方客户端） | 客户端安装器建的 | `E:\software\ima.copilot\ima.copilot.exe` |
 
-前五个 `.lnk` 里写死了三样本机路径：
+前六个自建 `.lnk` 里写死了三样本机路径：
 
 - `--user-data-dir="C:\Users\Administrator\AppData\Local\dsh\chrome-profile-xxx"`（带用户名）
 - 目标 `C:\Program Files\Google\Chrome\Application\chrome.exe`
@@ -39,7 +40,7 @@
 3. 脚本会：
    - 自动找 `chrome.exe`：标准安装路径 → 32 位路径 → 当前用户目录安装 → 注册表 App Paths；找不到会报错，此时用 `-ChromeExe <完整路径>` 显式指定。
    - 把 `icons\*.ico` 复制到 `%LOCALAPPDATA%\dsh\`。
-   - 在桌面生成 5 个快捷方式。`--user-data-dir` 和图标路径都取**当前用户**的 `%LOCALAPPDATA%`，不写死用户名。
+   - 在桌面生成 6 个快捷方式。`--user-data-dir` 和图标路径都取**当前用户**的 `%LOCALAPPDATA%`，不写死用户名。
 
 可选参数：
 
@@ -49,7 +50,7 @@
 | `-Desktop <目录>` | 生成到哪个目录（默认真实桌面，测试时可指到临时目录） |
 | `-ChromeExe <路径>` | Chrome 不在标准位置时显式指定 |
 
-## 生成的五个快捷方式
+## 生成的六个快捷方式
 
 参数格式统一是：
 
@@ -64,10 +65,13 @@ chrome.exe --app=<url> --user-data-dir="<当前用户的 LOCALAPPDATA>\dsh\<prof
 | MiniMax Code | `https://agent.minimax.cn/` | `chrome-profile-minimax` | 9335 | `minimax.ico` |
 | Qwen4-Max | `https://platform.qianwenai.com/try-ai/chat?models=qwen4-max&entry=chat&scene=chat` | `chrome-profile-qwplatform` | 9336 | `qwplatform.ico` |
 | ima 网页版 | `https://ima.qq.com/` | `chrome-profile-ima` | 9339 | `ima.ico` |
+| 智谱清言 | `https://chatglm.cn/` | `chrome-profile-chatglm` | 9340 | `chatglm.ico` |
 
 **千问的地址与原机桌面那个不同**：原机是 `https://www.qianwen.com/`，脚本里写的是 `/chat`。根路径会 302 到「千问Go!」的个人助理工作台（placeholder「今天一起做点什么？」，没有「添加附件」按钮）；`/chat` 才是带附件的问答界面，也是插件 `dsh-qwen-chat` 配置的 `homeUrl`。想保持原来的地址，改脚本里 `$apps` 第一条的 `Url` 即可。
 
 端口号和配置目录名与 `dsh-*-chat` 插件 `cordis.patch.yml` 里写的一致，所以从桌面打开的那个窗口插件能直接接管，不会另起一个 Chrome。
+
+智谱清言（`dsh-chatglm-chat`）默认访客就能文字对话；桌面窗口与插件共用 `chrome-profile-chatglm`。附件上传会要求登录，插件本身走文本注入，不依赖附件上传。`chatglm.ico` 取自官网 `https://chatglm.cn/favicon.ico` 并封装成含 16/24/32/48px 的 Windows ICO。
 
 ## 豆包和 ima 官方客户端
 
@@ -82,11 +86,11 @@ chrome.exe --app=<url> --user-data-dir="<当前用户的 LOCALAPPDATA>\dsh\<prof
 
 ## 登录态不会跟着走
 
-快捷方式只是打开窗口。每个窗口的登录态存在各自的 `chrome-profile-*` 目录里，Chrome 用 Windows DPAPI 加密、绑定当前用户，拷到另一台电脑解不开。新机首次打开每个 chat 都要登录一次，之后长期复用。脚本会建空的配置目录，Chrome 首次启动在里面初始化。
+快捷方式只是打开窗口。每个窗口的登录态存在各自的 `chrome-profile-*` 目录里，Chrome 用 Windows DPAPI 加密、绑定当前用户，拷到另一台电脑解不开。需要登录的功能在新机首次打开相应 chat 后登录一次，之后长期复用；智谱清言与千问 AI 平台体验页的访客文字对话可直接使用，但仍建议登录一次以获得自己的历史与可用额度。脚本会建空的配置目录，Chrome 首次启动在里面初始化。
 
 ## 如果还要在新电脑上用 DSH 的 chat 工具
 
-这只是桌面快捷方式。要在 DSH 里用 `ima_chat` / `deepseek_chat` / `qwen_chat` 等工具，还得在新电脑装 DSH 和对应插件（`dsh-*-chat` 这七个仓库都在 github.com/vbcssc 下）。注意两件事：
+这只是桌面快捷方式。要在 DSH 里用 `chatglm_chat` / `ima_chat` / `deepseek_chat` / `qwen_chat` 等工具，还得在新电脑装 DSH 和 `dsh-chat-all` 聚合插件（`github.com/vbcssc/dsh-chat-all`，内含八个 `dsh-*-chat` 子包）。注意两件事：
 
 - profile 的 `package.json` 里插件 `link:` 路径是 `D:/docker_and_big_models/...`，换机器要改成新位置，或者 `dsh plugin add` 重新装。
 - 插件的 `chromeExe` 默认是 `C:\Program Files\Google\Chrome\Application\chrome.exe`。新机 Chrome 装在别处的话要改插件配置——脚本找 Chrome 是自动的，插件不是。

@@ -4,14 +4,40 @@
 # 行 id 统一带 chat- 前缀，与子包单独安装时的 id（= 包名）区分开，
 # 所以「整包挂载」和「只装其中一个」可以共存而不撞 id。
 #
-# 挂载后七个子插件各是一条独立的行，可以单独 enabled: false，不用把整套都关掉。
-# 默认关着的行（enabled: false）是之前本机就没挂载的那三个，想用改成 true 即可；
+# 挂载后每个子插件各是一条独立的行，可以单独 enabled: false，不用把整套都关掉。
+# 默认关着的行（enabled: false）是之前本机就没挂载的插件，想用改成 true 即可；
 # 子包单独安装时用各自包内的 cordis.patch.yml，那份里 enabled 一律是 true。
 
 # from self
 - insert:
     - id: dsh-chat-all
       name: dsh-chat-all
+
+# from ../dsh-chatglm-chat
+# 智谱清言 ChatGLM 网页版（chatglm.cn），可选 GLM-5.3 / GLM-5.3-Flash 与三档思考强度，访客文字对话、文件内容注入，端口 9340
+- insert:
+    - id: chat-chatglm
+      name: dsh-chatglm-chat
+      config:
+        enabled: true
+        # 专用 CDP 端口。避开千问网页版（9333）、MiniMax（9335）、Qwen4-Max（9336）、DeepSeek（9337）、Step（9338）、ima（9339）；和桌面快捷方式共用。
+        cdpPort: 9340
+        # Chrome 主程序；装到别处时改成自己的路径
+        chromeExe: 'C:\Program Files\Google\Chrome\Application\chrome.exe'
+        # 专用配置目录。空串 = %LOCALAPPDATA%\dsh\chrome-profile-chatglm。和桌面快捷方式「智谱清言」共用同一个目录，双击打开的那个窗口插件能直接接管。
+        profileDir: ''
+        # ChatGLM 网页对话首页；每次不带 job_id 的新提问都会导航到这里开一个新对话。
+        homeUrl: 'https://chatglm.cn/'
+        # 一次提问的单次等待预算（毫秒），不是生成上限。ChatGLM 会先思考、有时使用网页搜索，长回答可按需给 300000。
+        timeoutMs: 180000
+        # 新提问默认模型。空串 = 沿用专用窗口页面当前。可填 glm-5.3-flash（GLM-5.3-Flash，flash 简写也可）或 glm-5.3（GLM-5.3）；不认识的模型加载即报错。显式选择会保留在页面配置。
+        model: ''
+        # 新提问默认思考强度。空串 = 沿用页面当前。low = 快速，high = 深度（处理复杂任务），max = 极致（全力推理，耗时更长）；也接受中文显示名。只对新的提问生效，不是 token 用量。
+        reasoningEffort: ''
+        # CDP 不通时是否自动拉起专用 Chrome
+        autoLaunch: true
+        # 用 --app=<homeUrl> 起成独立应用窗口（无地址栏、无标签页）
+        appMode: true
 
 # from ../dsh-deepseek-chat
 # DeepSeek 网页版（chat.deepseek.com），端口 9337

@@ -2,7 +2,7 @@
 /**
  * 从仓库根的 aggregate.json 生成两处 cordis.patch.yml：
  *
- *   1. cordis.patch.yml                   —— 聚合壳（就是仓库根这个包），七条 insert，行 id 带 chat- 前缀
+ *   1. cordis.patch.yml                   —— 聚合壳（就是仓库根这个包），先插入壳自身，再每个子插件一条 insert（子插件行 id 带 chat- 前缀）
  *   2. packages/<子包>/cordis.patch.yml   —— 子包单独安装时用，一条 insert，id = 包名
  *
  * 一份清单两个产物，是为了让「整包挂载」和「只装一个」共用同一套默认配置，
@@ -98,8 +98,8 @@ function renderShellPatch(manifest) {
     `# 行 id 统一带 ${manifest.shell.idPrefix} 前缀，与子包单独安装时的 id（= 包名）区分开，`,
     '# 所以「整包挂载」和「只装其中一个」可以共存而不撞 id。',
     '#',
-    '# 挂载后七个子插件各是一条独立的行，可以单独 enabled: false，不用把整套都关掉。',
-    '# 默认关着的行（enabled: false）是之前本机就没挂载的那三个，想用改成 true 即可；',
+    '# 挂载后每个子插件各是一条独立的行，可以单独 enabled: false，不用把整套都关掉。',
+    '# 默认关着的行（enabled: false）是之前本机就没挂载的插件，想用改成 true 即可；',
     '# 子包单独安装时用各自包内的 cordis.patch.yml，那份里 enabled 一律是 true。',
     '',
     '# from self',

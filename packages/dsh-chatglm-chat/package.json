@@ -1,0 +1,42 @@
+{
+  "name": "dsh-chatglm-chat",
+  "version": "0.1.0",
+  "description": "把智谱清言 ChatGLM 网页版（chatglm.cn）接进 DeepSeek Harness：chatglm_chat 提问并拿回正文，chatglm_status 查连接。访客可发文字，文件内容读成文本注入，总长不超过 80000 个 UTF-16 码元；基于 CDP 驱动专用 Chrome 配置目录，不需要 API Key。",
+  "keywords": [
+    "dsh",
+    "dsh-plugin",
+    "deepseek-harness",
+    "chatglm",
+    "glm",
+    "智谱清言",
+    "chat",
+    "llm",
+    "cdp"
+  ],
+  "type": "module",
+  "main": "lib/index.js",
+  "exports": {
+    ".": "./lib/index.js",
+    "./bridge": "./lib/bridge.mjs",
+    "./package.json": "./package.json"
+  },
+  "files": [
+    "lib",
+    "tools",
+    "cordis.patch.yml",
+    "README.md"
+  ],
+  "scripts": {
+    "chat": "node tools/chat.mjs",
+    "test": "node --test tests/plugin.test.mjs tests/chatglm.test.mjs"
+  },
+  "engines": {
+    "node": ">=22"
+  },
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    }
+  },
+  "license": "MIT"
+}

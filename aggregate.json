@@ -6,6 +6,34 @@
   },
   "rows": [
     {
+      "id": "chat-chatglm",
+      "package": "dsh-chatglm-chat",
+      "note": "智谱清言 ChatGLM 网页版（chatglm.cn），可选 GLM-5.3 / GLM-5.3-Flash 与三档思考强度，访客文字对话、文件内容注入，端口 9340",
+      "config": {
+        "enabled": true,
+        "cdpPort": 9340,
+        "chromeExe": "C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe",
+        "profileDir": "",
+        "homeUrl": "https://chatglm.cn/",
+        "timeoutMs": 180000,
+        "model": "",
+        "reasoningEffort": "",
+        "autoLaunch": true,
+        "appMode": true
+      },
+      "fieldNotes": {
+        "cdpPort": "专用 CDP 端口。避开千问网页版（9333）、MiniMax（9335）、Qwen4-Max（9336）、DeepSeek（9337）、Step（9338）、ima（9339）；和桌面快捷方式共用。",
+        "chromeExe": "Chrome 主程序；装到别处时改成自己的路径",
+        "profileDir": "专用配置目录。空串 = %LOCALAPPDATA%\\dsh\\chrome-profile-chatglm。和桌面快捷方式「智谱清言」共用同一个目录，双击打开的那个窗口插件能直接接管。",
+        "homeUrl": "ChatGLM 网页对话首页；每次不带 job_id 的新提问都会导航到这里开一个新对话。",
+        "timeoutMs": "一次提问的单次等待预算（毫秒），不是生成上限。ChatGLM 会先思考、有时使用网页搜索，长回答可按需给 300000。",
+        "autoLaunch": "CDP 不通时是否自动拉起专用 Chrome",
+        "appMode": "用 --app=<homeUrl> 起成独立应用窗口（无地址栏、无标签页）",
+        "model": "新提问默认模型。空串 = 沿用专用窗口页面当前。可填 glm-5.3-flash（GLM-5.3-Flash，flash 简写也可）或 glm-5.3（GLM-5.3）；不认识的模型加载即报错。显式选择会保留在页面配置。",
+        "reasoningEffort": "新提问默认思考强度。空串 = 沿用页面当前。low = 快速，high = 深度（处理复杂任务），max = 极致（全力推理，耗时更长）；也接受中文显示名。只对新的提问生效，不是 token 用量。"
+      }
+    },
+    {
       "id": "chat-deepseek",
       "package": "dsh-deepseek-chat",
       "enabledInBundle": false,

@@ -8,6 +8,9 @@ importers:
 
   .:
     dependencies:
+      dsh-chatglm-chat:
+        specifier: workspace:*
+        version: link:packages/dsh-chatglm-chat
       dsh-deepseek-chat:
         specifier: workspace:*
         version: link:packages/dsh-deepseek-chat
@@ -29,6 +32,8 @@ importers:
       dsh-stepfun-chat:
         specifier: workspace:*
         version: link:packages/dsh-stepfun-chat
+
+  packages/dsh-chatglm-chat: {}
 
   packages/dsh-deepseek-chat: {}
 
