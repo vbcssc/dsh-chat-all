@@ -37,7 +37,7 @@ const DEFAULTS = {
   timeoutMs: 180000,
   autoLaunch: true,
   appMode: true,
-  autoThinking: true,
+  autoThinking: false,
   saveDir: DEFAULT_CHECKPOINT_DIR,
 }
 
@@ -136,6 +136,8 @@ export function runScript(runtime, payload, opts, scriptPath = CHAT_MJS) {
               handedStage.savedChars = Math.max(0, Number(ev.saved_chars) || 0)
             }
             handedStage.saveError = typeof ev.save_error === 'string' && ev.save_error ? ev.save_error : ''
+            if (ev.heartbeat && typeof ev.heartbeat === 'object') handedStage.heartbeat = { ...ev.heartbeat }
+            if (ev.quota && typeof ev.quota === 'object') handedStage.quota = { ...ev.quota }
           }
           return
         }
@@ -150,6 +152,8 @@ export function runScript(runtime, payload, opts, scriptPath = CHAT_MJS) {
           seconds: Math.max(0, Number(ev.seconds) || 0),
           ...(typeof ev.saved_path === 'string' && ev.saved_path ? { savedPath: ev.saved_path, savedChars: Math.max(0, Number(ev.saved_chars) || 0) } : {}),
           ...(typeof ev.save_error === 'string' && ev.save_error ? { saveError: ev.save_error } : {}),
+          ...(ev.heartbeat && typeof ev.heartbeat === 'object' ? { heartbeat: { ...ev.heartbeat } } : {}),
+          ...(ev.quota && typeof ev.quota === 'object' ? { quota: { ...ev.quota } } : {}),
         }
         settleOuter(handedStage)
         return
@@ -216,6 +220,12 @@ function buildChatDescription(config) {
     '该平台自带的附件上传只会把摘要交给模型（实测只收到摘要片段），所以这里不走上传；单次注入上限约 30 万字符。',
     '平台自身的上传额度（仅在你想让人手动上传时相关）：图片 5 个、视频 1 个、文档 1 个、音频 1 个。',
     '',
+    '会话：每次带 prompt 的新调用默认 session=fresh，会导航成干净会话，旧聊天不会自动保留；互不相关的第二意见用默认值。',
+    '- 迭代修改刚才的回答时显式传 session=continue：不刷新，在当前健康且已有一轮完成回答的页面继续提交新指令（仍需把这次改动说完整）。若页面正在生成、停在错误气泡、刚刷新为空、只读或不可编辑，continue 明确失败，不会偷偷新建会话或假装记得；这时改用 fresh 并把原要求/必要片段带全。',
+    '思考开关：thinking 是每次调用的布尔值，省略时取配置 autoThinking（当前默认 ' + (config.autoThinking ? 'true' : 'false') + '）。默认关闭以更快得到可见正文和快照，适合日常代码/文本；复杂算法和疑难推理可显式 true。结果的 thinking_requested 是请求值；thinking 是切换后的实际复核状态（clicked-on/off、already-on/off、unverified-on/off 等），unverified 不代表确认生效。session/thinking 不能和 job_id 或 cancel_job_id 同传。',
+    '访客额度与心跳：页面自己的 getXUmidNumber 响应只读映射为 quota={used,limit,remaining,exhausted,source}；结果里没带 quota 表示未知，不是无限额度。剩余 <=5 会提醒，确定耗尽时在输入/提交前返回 error_code=VISITOR_QUOTA_EXHAUSTED 且本次不发送。失败的尝试也可能计次，不要自动重试来碰运气，更不要切访客身份绕过额度。',
+    '生成中的 heartbeat 包含 phase、stream_active、sse_bytes、idle_ms：awaiting-output 表示已提交但还没看到正文，可能正在深度思考或服务端缓冲；writing 表示已见正文且流仍在；finalizing 表示流收完等页面稳定；network-error 表示观测到非主动取消的传输失败。它是只读遥测，不含隐藏思考文本，也不能保证回答质量；静默不代表失败，不要据此重发。',
+    '',
     '长回答与 timeout_ms（只表示单次等待预算，不是生成上限，也不是输出截断）：',
     `- 正常完成：ok=true、status=completed，answer 是完整正文并带 usage；默认 timeout_ms=${config.timeoutMs}，大文件或长任务可按需给 300000。`,
     '- 预算到期但千问仍在生成：返回 ok=true、status=generating、job_id、partial_chars（到期时的字符数快照，仅进度，不是正文）。这不是失败，也不是截断；原回答在后台继续生成。',
@@ -252,6 +262,35 @@ export function mapUsage(u) {
   return Object.keys(out).length ? out : undefined
 }
 
+/** 访客额度的公开输出：只保留已知的非负数字，不把未知当成 0。 */
+export function mapQuota(q) {
+  if (!q || typeof q !== 'object') return undefined
+  const out = {}
+  for (const k of ['used', 'limit', 'remaining']) {
+    if (q[k] === null || q[k] === undefined || q[k] === '') continue
+    const n = Number(q[k])
+    if (Number.isFinite(n) && n >= 0) out[k] = n
+  }
+  if (out.remaining === undefined && out.used !== undefined && out.limit !== undefined) out.remaining = Math.max(0, out.limit - out.used)
+  if (out.remaining !== undefined) out.exhausted = out.remaining <= 0
+  if (typeof q.source === 'string' && q.source) out.source = q.source
+  return Object.keys(out).length ? out : undefined
+}
+
+/** 把 bridge/子进程的实时心跳转成工具输出；不包含思考文本，只含阶段/流量/静默时长。 */
+export function mapHeartbeat(h) {
+  if (!h || typeof h !== 'object') return undefined
+  const phases = new Set(['awaiting-submit', 'awaiting-output', 'writing', 'finalizing', 'network-error', 'unknown'])
+  const out = { phase: phases.has(h.phase) ? h.phase : 'unknown' }
+  if (typeof h.streamActive === 'boolean') out.stream_active = h.streamActive
+  for (const [from, to] of [['sseBytes', 'sse_bytes'], ['idleMs', 'idle_ms']]) {
+    if (h[from] === null || h[from] === undefined) continue
+    const n = Number(h[from])
+    if (Number.isFinite(n) && n >= 0) out[to] = Math.round(n)
+  }
+  return out
+}
+
 /** 把子进程磁盘快照元数据转成工具输出字段。 */
 export function mapSavedFields(r) {
   if (!r || typeof r !== 'object') return {}
@@ -278,7 +317,9 @@ function toCompletedOutput(r) {
     ...(r.truncated === undefined ? {} : { truncated: Boolean(r.truncated) }),
     ...(Number.isFinite(Number(r.seconds)) ? { seconds: Number(r.seconds) } : {}),
     ...(r.thinking ? { thinking: String(r.thinking) } : {}),
+    ...(typeof r.thinking_requested === 'boolean' ? { thinking_requested: r.thinking_requested } : {}),
     ...(usage ? { usage } : {}),
+    ...(mapQuota(r.quota) ? { quota: mapQuota(r.quota) } : {}),
     ...mapSavedFields(r),
   }
 }
@@ -292,7 +333,65 @@ function toFailedOutput(error, raw = null) {
   if (Number.isFinite(chars) && chars > 0) out.partial_chars = chars
   if (raw.error_code) out.error_code = String(raw.error_code)
   if (raw.request_id) out.request_id = String(raw.request_id)
+  const quota = mapQuota(raw.quota)
+  if (quota) out.quota = quota
+  const heartbeat = mapHeartbeat(raw.heartbeat)
+  if (heartbeat) out.heartbeat = heartbeat
   return out
+}
+
+const QUOTA_SCHEMA = {
+  type: 'object',
+  description: '页面自己发出的 getXUmidNumber 响应中的访客额度（只读观察）；网络响应没抓到时可来自页面低额度提示，此时可能只有 remaining。未知就不出现，不把未知当作 0。',
+  properties: {
+    used: { type: 'number', description: '已使用的访客体验次数（网络响应里的 xUmidNumber）。' },
+    limit: { type: 'number', description: '当前访客身份的总体验次数，实测为 20。' },
+    remaining: { type: 'number', description: '剩余次数 = max(0, limit-used)，或页面提示里读到的剩余次数。' },
+    exhausted: { type: 'boolean', description: '是否已经确定用完。' },
+    source: { type: 'string', description: '证据来源：page_network=页面真实配额响应；page_notice=页面低额度/耗尽提示。' },
+  },
+  additionalProperties: false,
+}
+
+const HEARTBEAT_SCHEMA = {
+  type: 'object',
+  description: '回答期间的只读心跳，只含阶段、SSE 收到字节数与网络静默时长；不包含也不落盘灰色思考正文。状态是最近一次上报时的快照。',
+  properties: {
+    phase: { type: 'string', enum: ['awaiting-submit', 'awaiting-output', 'writing', 'finalizing', 'network-error', 'unknown'], description: 'awaiting-submit=已准备提交；awaiting-output=回答流已有网络活动但尚未见可见正文（可能在深度思考或服务端缓冲）；writing=已见正文且仍在流式接收；finalizing=SSE 已收完但页面尚未确认稳定；network-error=回答流非主动取消的传输失败；unknown=暂无可判定信号。' },
+    stream_active: { type: 'boolean', description: '是否仍有 console4Json 回答流在 CDP 中在途。' },
+    sse_bytes: { type: 'number', description: '本轮 console4Json 回答流经 Network.dataReceived 观测到的累计原始传输字节（含协议/编码开销，不是可见正文字符数）。' },
+    idle_ms: { type: 'number', description: '距最近一次观测到该回答流网络活动（响应、数据块或结束事件）的毫秒数；还没观测到活动时不出现。' },
+  },
+  additionalProperties: false,
+}
+
+function describeQuota(q) {
+  if (!q) return ''
+  if (q.remaining === 0 || q.exhausted) {
+    return Number.isFinite(Number(q.limit)) ? `访客额度已用完（已用 ${q.used ?? '未知'} / ${q.limit}）` : '访客提示：访客体验次数已用完'
+  }
+  if (Number.isFinite(Number(q.remaining))) {
+    const detail = Number.isFinite(Number(q.limit)) ? `已用 ${q.used} / ${q.limit}` : '来自页面提示'
+    return `访客额度剩 ${q.remaining} 次（${detail}）` + (Number(q.remaining) <= 5 ? '——次数已不多，避免无谓重试' : '')
+  }
+  return ''
+}
+
+function describeHeartbeat(h) {
+  if (!h || typeof h !== 'object') return ''
+  const labels = {
+    'awaiting-submit': '等待提交',
+    'awaiting-output': '等待首段正文（可能正在深度思考或服务端缓冲）',
+    'writing': '正文输出中',
+    'finalizing': 'SSE 已收完，等待页面稳定收尾',
+    'network-error': '回答流传输失败',
+    'unknown': '暂无可判定信号',
+  }
+  const bits = [labels[h.phase] || labels.unknown]
+  if (typeof h.stream_active === 'boolean') bits.push(h.stream_active ? '回答流在途' : '回答流不在途')
+  if (Number.isFinite(Number(h.sse_bytes))) bits.push(`SSE 已收 ${h.sse_bytes} 字节`)
+  if (Number.isFinite(Number(h.idle_ms))) bits.push(`距最近网络活动 ${h.idle_ms} ms`)
+  return `心跳：${bits.join(' · ')}`
 }
 
 /** qwen_ai_chat 的输出结构。 */
@@ -313,7 +412,7 @@ const CHAT_OUTPUT = {
       saved_path: { type: 'string', description: '任务 Markdown 快照的绝对路径。generating 时是后台边生成边写入的部分正文（文件仍可能继续增长，不是完整答案，也不是最终 result）；failed 时是错误前最后成功保存的部分正文，可用文件读取工具读回继续；completed 时是完整回答的备份。' },
       saved_chars: { type: 'number', description: '最近一次上报时 saved_path 对应文件已持久化的字符数。原收集进程在后台可能已继续写入更多，磁盘实际内容以文件为准；failed 的 saved_chars 是错误前最终成功落盘值。' },
       save_error: { type: 'string', description: '磁盘快照写入失败的原始错误；仅写入失败时出现，此时不能把旧的 saved_chars 当成最新进度。' },
-      error_code: { type: 'string', description: 'failed 时平台页面报告的原始错误码，例如 SSE_TRANSPORT。' },
+      error_code: { type: 'string', description: 'failed 时的原始错误码：页面错误如 SSE_TRANSPORT；插件自己的可判定原因如 VISITOR_QUOTA_EXHAUSTED、COMPOSER_READONLY、PAGE_NOT_READY、NO_ACTIVE_CONVERSATION、CDP_STREAM_FAILED。' },
       request_id: { type: 'string', description: 'failed 时平台错误附带的 RequestId，便于定位。' },
       answer: { type: 'string', description: '仅 status=completed 时为完整最终回答。generating 不会带半截 answer。' },
       files: { type: 'array', items: { type: 'string' } },
@@ -321,7 +420,10 @@ const CHAT_OUTPUT = {
       message_chars: { type: 'number' },
       truncated: { type: 'boolean', description: '仅指上游已确认截断；等待预算到期不再标为 truncated。' },
       seconds: { type: 'number' },
-      thinking: { type: 'string', description: '「深度思考」开关的处理结果：clicked / already / no-button / skipped' },
+      thinking: { type: 'string', description: '「深度思考」实际切换/复核结果：already-on、already-off、clicked-on、clicked-off、unverified-on、unverified-off、no-button、error。clicked-on/off 表示点击后复读已确认；unverified 表示请求了但没确认生效。' },
+      thinking_requested: { type: 'boolean', description: '本次调用实际请求的深度思考开关（来自参数 thinking，否则取配置 autoThinking；默认 false）。' },
+      heartbeat: HEARTBEAT_SCHEMA,
+      quota: QUOTA_SCHEMA,
       usage: {
         type: 'object',
         description: '本轮回答的上下文用量，来自 console4Json 的 SSE 响应：input_tokens 是本轮输入 tokens（含历史上下文），output_tokens 是回答消耗，context_window 是 ContextWindow（1000000），percent = total_tokens / context_window × 100。只反映最近一次回答时的状态；没抓到响应时不出现。',
@@ -342,14 +444,23 @@ const CHAT_OUTPUT = {
   render: (_args, value) => {
     if (!value.ok) {
       const head = `千问 AI 平台调用失败：${value.error || '未知错误'}`
+      const codeLine = value.error_code ? `错误码：${value.error_code}${value.request_id ? ` · RequestId：${value.request_id}` : ''}` : ''
+      const quotaLine = describeQuota(value.quota)
+      const heartbeatLine = describeHeartbeat(value.heartbeat)
+      const quotaAdvice = value.error_code === 'VISITOR_QUOTA_EXHAUSTED'
+        ? '本次未提交问题，未消耗新的体验次数。不要自动重试、换节点或更换访客身份来绕过额度；可登录解锁更多额度或等待恢复。'
+        : ''
       const warn = value.save_error ? `磁盘快照写入有警告：${value.save_error}。恢复前先读取快照核对实际内容，不要把内存进度当作已保存字符。` : ''
       if (!(value.saved_chars > 0 && value.saved_path)) {
-        return [{ type: 'text', text: [head, warn].filter(Boolean).join('\n') }]
+        return [{ type: 'text', text: [head, codeLine, quotaLine, heartbeatLine, quotaAdvice, warn].filter(Boolean).join('\n') }]
       }
       return [{
         type: 'text',
         text: [
           head,
+          codeLine,
+          quotaLine,
+          heartbeatLine,
           `已保留部分输出：${value.saved_chars} 字符，磁盘快照：${value.saved_path}`,
           ...(warn ? [warn] : []),
           '这只是失败前已落盘的部分正文，不是完整 answer，也不是上游确认截断。',
@@ -374,6 +485,7 @@ const CHAT_OUTPUT = {
           `千问仍在生成 · 本次已等待 ${waited} · 预算到期时可见 ${Number(value.partial_chars) || 0} 字符`,
           '这不是输出截断，也不是失败。原回答仍在后台继续生成，请不要发「继续」或重新提问。',
           ...saved,
+          ...[describeHeartbeat(value.heartbeat), describeQuota(value.quota)].filter(Boolean),
           `任务 job_id：${value.job_id}`,
           `下一步：调用 qwen_ai_chat({ job_id: ${value.job_id}, timeout_ms: 60000 })。若仍未完成会继续返回同一 job_id；完成后返回完整 answer。`,
         ].join('\n'),
@@ -389,6 +501,8 @@ const CHAT_OUTPUT = {
     if (value.message_chars) bits.push(`${value.message_chars} 字符`)
     if (value.truncated) bits.push('上游确认截断')
     if (value.usage && Number.isFinite(Number(value.usage.percent))) bits.push(`上下文已用 ${Number(value.usage.percent).toFixed(2)}%`)
+    if (value.thinking) bits.push(`深度思考 ${value.thinking_requested === true ? '请求开' : value.thinking_requested === false ? '请求关' : '设置'} → ${value.thinking}`)
+    if (describeQuota(value.quota)) bits.push(describeQuota(value.quota))
     const savedLine = value.saved_path && value.saved_chars >= 0
       ? value.save_error
         ? `\n磁盘快照未完整写入（${value.save_error}）；磁盘上保存到 ${value.saved_chars} 字符：${value.saved_path}。本次返回的完整 answer 不受影响，请勿只依赖磁盘快照续写。`
@@ -412,16 +526,31 @@ const STATUS_OUTPUT = {
       url: { type: 'string' },
       chromeExeExists: { type: 'boolean' },
       profileDirExists: { type: 'boolean' },
+      pageReady: { type: 'boolean', description: '输入框、模型配置、思考按钮和发送按钮是否都已可交互；不代表额度一定充足。' },
+      composerVisible: { type: 'boolean' },
+      composerEditable: { type: 'boolean', description: '输入框是否真的可编辑；额度耗尽时通常可见但不可编辑。' },
+      generating: { type: 'boolean', description: '页面是否正显示「停止生成」，即有一轮回答未结束（可能是别处发起的）。' },
+      thinkingAvailable: { type: 'boolean', description: '页面上是否找到可见的「深度思考」按钮。' },
+      pageNotice: { type: 'string', description: '页面访客额度/只读等提示的只读文本片段。' },
+      quota: QUOTA_SCHEMA,
+      error: { type: 'string', description: '只读探测页面状态时的错误（若有）。' },
       hint: { type: 'string' },
     },
     required: ['cdpAlive', 'port', 'pageFound'],
   },
-  render: (_args, value) => [{
-    type: 'text',
-    text: value.cdpAlive
-      ? `千问 AI 平台：调试端口 ${value.port} 在线${value.pageFound ? '，页面已就绪' : '，但没有找到对话页'}`
-      : `千问 AI 平台：调试端口 ${value.port} 没有响应（插件会在下次调用时自动拉起 Chrome）`,
-  }],
+  render: (_args, value) => {
+    const base = value.cdpAlive
+      ? `千问 AI 平台：调试端口 ${value.port} 在线${value.pageFound ? (value.pageReady === false ? '，页面已找到但交互尚未就绪' : '，页面已就绪') : '，但没有找到对话页'}`
+      : `千问 AI 平台：调试端口 ${value.port} 没有响应（插件会在下次调用时自动拉起 Chrome）`
+    const lines = [base]
+    if (value.quota && describeQuota(value.quota)) lines.push(describeQuota(value.quota))
+    else if (value.pageFound) lines.push('访客额度：暂未取得（不影响尝试；若页面提示只读或耗尽，插件会在发送前拒绝）')
+    if (value.generating) lines.push('页面当前有一轮回答正在生成。')
+    if (value.composerEditable === false) lines.push('输入框当前不可编辑：常见原因是访客额度耗尽或页面尚未初始化完成。')
+    if (value.pageNotice) lines.push(`页面提示：${value.pageNotice}`)
+    if (value.error) lines.push(`状态探测错误：${value.error}`)
+    return [{ type: 'text', text: lines.join('\n') }]
+  },
 }
 
 /**
@@ -473,6 +602,8 @@ export function apply(ctx, rawConfig, hooks = {}) {
     // runScript 会把同一收集子进程后续上报的进度写回 job.progress；
     // 不能用注册时拷贝的初值，否则续取一直显示第一次 generating 的旧进度。
     const latest = job.progress || job
+    const heartbeat = mapHeartbeat(latest.heartbeat)
+    const quota = mapQuota(latest.quota || job.quota)
     return {
       ok: true,
       status: 'generating',
@@ -481,6 +612,8 @@ export function apply(ctx, rawConfig, hooks = {}) {
       partial_chars: latest.partialChars,
       ...(latest.savedPath ? { saved_path: latest.savedPath, saved_chars: latest.savedChars } : {}),
       ...(latest.saveError ? { save_error: latest.saveError } : {}),
+      ...(heartbeat ? { heartbeat } : {}),
+      ...(quota ? { quota } : {}),
     }
   }
 
@@ -497,6 +630,8 @@ export function apply(ctx, rawConfig, hooks = {}) {
       savedPath: stage.savedPath || '',
       savedChars: stage.savedChars || 0,
       saveError: stage.saveError || '',
+      heartbeat: stage.heartbeat || null,
+      quota: stage.quota || null,
       progress: stage,
       finishedAt: 0,
       waiters: new Set(),
@@ -613,6 +748,15 @@ export function apply(ctx, rawConfig, hooks = {}) {
           type: 'number',
           description: `单次等待预算（毫秒），默认 ${config.timeoutMs}。不是生成上限：到期仍在生成会返回 status=generating 和 job_id，原回答继续生成。续取时同样表示本次愿意等多久，可按需设 60000；大文件首次调用可给 300000。`,
         },
+        session: {
+          type: 'string',
+          enum: ['fresh', 'continue'],
+          description: '新 prompt 使用哪个页面会话，默认 fresh。fresh=先导航到干净会话（不延续任何旧上下文）；continue=不刷新，沿用当前页面上已完成的对话。continue 遇到生成中、只读、错误气泡、空会话或不可交互页面会明确失败，不会偷偷刷新或假装记得。仅跟 prompt 一起用，不能和 job_id/cancel_job_id 同传。',
+        },
+        thinking: {
+          type: 'boolean',
+          description: `本次是否开启页面「深度思考」。省略时用配置 autoThinking（当前默认 ${config.autoThinking ? '开' : '关'}）。false 更快得到可见正文和可恢复快照，适合日常代码、文本；true 适合复杂算法、疑难排查。完成结果的 thinking 报告实际复读状态（clicked-on/off、already-on/off、unverified-on/off 等），unverified 表示未确认生效。仅跟 prompt 一起用。`,
+        },
         job_id: {
           type: 'string',
           description: '续取上一次返回 status=generating 时给的任务句柄。只等待或领取原回答，不发送新消息；不要和 prompt 同时传。',
@@ -630,6 +774,11 @@ export function apply(ctx, rawConfig, hooks = {}) {
       const cancelIdArg = typeof args?.cancel_job_id === 'string' ? args.cancel_job_id.trim() : ''
       const prompt = typeof args?.prompt === 'string' ? args.prompt : ''
       const timeoutMs = Number(args?.timeout_ms) > 0 ? Number(args.timeout_ms) : config.timeoutMs
+      if (args?.thinking !== undefined && typeof args.thinking !== 'boolean') throw new Error('thinking 必须是布尔值 true 或 false')
+      const session = args?.session === undefined ? 'fresh' : args.session
+      if (session !== 'fresh' && session !== 'continue') throw new Error('session 只能是 fresh 或 continue')
+      if ((jobIdArg || cancelIdArg) && (args?.thinking !== undefined || args?.session !== undefined)) throw new Error('thinking/session 只用于带 prompt 的新提问，不能和 job_id 或 cancel_job_id 同时使用')
+      const wantThinking = args?.thinking === undefined ? config.autoThinking : args.thinking
 
       if (cancelIdArg) {
         if (jobIdArg || prompt.trim()) throw new Error('cancel_job_id 不能和 prompt 或 job_id 同时使用')
@@ -671,7 +820,8 @@ export function apply(ctx, rawConfig, hooks = {}) {
           profileDir: config.profileDir,
           homeUrl: config.homeUrl,
           saveDir: config.saveDir,
-          autoThinking: config.autoThinking,
+          autoThinking: wantThinking,
+          session,
           autoLaunch: config.autoLaunch,
           appMode: config.appMode,
         }, { signal: exec?.signal, timeoutMs })
@@ -711,6 +861,14 @@ export function apply(ctx, rawConfig, hooks = {}) {
         ...(r.url ? { url: String(r.url) } : {}),
         ...(r.chromeExeExists === undefined ? {} : { chromeExeExists: Boolean(r.chromeExeExists) }),
         ...(r.profileDirExists === undefined ? {} : { profileDirExists: Boolean(r.profileDirExists) }),
+        ...(typeof r.pageReady === 'boolean' ? { pageReady: r.pageReady } : {}),
+        ...(typeof r.composerVisible === 'boolean' ? { composerVisible: r.composerVisible } : {}),
+        ...(typeof r.composerEditable === 'boolean' ? { composerEditable: r.composerEditable } : {}),
+        ...(typeof r.generating === 'boolean' ? { generating: r.generating } : {}),
+        ...(typeof r.thinkingAvailable === 'boolean' ? { thinkingAvailable: r.thinkingAvailable } : {}),
+        ...(r.pageNotice ? { pageNotice: String(r.pageNotice) } : {}),
+        ...(mapQuota(r.quota) ? { quota: mapQuota(r.quota) } : {}),
+        ...(r.error ? { error: String(r.error) } : {}),
         ...(hint ? { hint } : {}),
       }
     },

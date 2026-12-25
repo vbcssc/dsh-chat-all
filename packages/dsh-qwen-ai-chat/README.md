@@ -8,7 +8,7 @@
 |---|---|---|
 | 站点 | www.qianwen.com（消费端网页版） | platform.qianwenai.com（模型体验中心） |
 | 登录 | 需要 | 不需要，未登录可用 |
-| 会话 | 有历史列表，可续聊 | 单会话，刷新即新对话 |
+| 会话 | 历史列表，可续聊 | 默认每轮新会话；可用 `session: "continue"` 在当前页面上接着问 |
 | 模型 | Qwen-快速 / Qwen3.7-Max | Qwen4-Max |
 | CDP 端口 | 9333 | 9336 |
 
@@ -49,6 +49,8 @@ chrome.exe --app=https://platform.qianwenai.com/try-ai/chat?models=qwen4-max&ent
 | `prompt` | string | 新问题或指令；普通提问时必填。和 `job_id` / `cancel_job_id` 互斥 |
 | `files` | string[] | 文件绝对路径；内容读成文本注入，模型能看到全文；只能随新 `prompt` 传 |
 | `timeout_ms` | number | **单次等待预算**，默认 180000；不是生成上限，到期仍在生成会返回 `generating`，不会截断原回答 |
+| `session` | string | 可选，`fresh`（默认）或 `continue`。`fresh` 每轮先到首页重新开始，不延续旧对话；`continue` 在当前页面的已完成会话里接着问。只能随新 `prompt` 使用，不能和 `job_id` / `cancel_job_id` 同传 |
+| `thinking` | boolean | 可选，单次覆盖配置 `autoThinking`（默认关）。`true` 请求开启「深度思考」，`false` 请求关闭；仅随新 `prompt` 使用。结果里的 `thinking_requested` 是请求，`thinking` 才是点击后复读的实际状态 |
 | `job_id` | string | 续取之前返回 `status: "generating"` 的原回答；只等待/领取，不重发 prompt、不刷新页面 |
 | `cancel_job_id` | string | 显式停止并放弃某个未完成任务；只有确认不再需要原回答时才用；会删除该任务的磁盘快照 |
 
@@ -56,7 +58,7 @@ chrome.exe --app=https://platform.qianwenai.com/try-ai/chat?models=qwen4-max&ent
 
 ### `qwen_ai_status`
 
-报告 CDP 端口是否在监听、页面是否就绪、Chrome 与配置目录是否存在。
+报告 CDP 端口是否在监听、页面是否就绪、Chrome 与配置目录是否存在；在线时还只读查看页面是否可交互（`pageReady`、`composerVisible`、`composerEditable`、`generating`、`thinkingAvailable`、`pageNotice` 等）以及最近已知的访客 `quota`。它是状态快照，不提交问题、不切换会话，也不消耗次数。
 
 ## 配置
 
@@ -67,14 +69,72 @@ chrome.exe --app=https://platform.qianwenai.com/try-ai/chat?models=qwen4-max&ent
 | `cdpPort` | `9336` | 调试端口 |
 | `chromeExe` | Chrome 安装路径 | 主程序位置 |
 | `profileDir` | `''` | 空串 = `%LOCALAPPDATA%\dsh\chrome-profile-qwplatform` |
-| `homeUrl` | 体验页地址 | 每次提问都导航到这里，等于开新对话 |
+| `homeUrl` | 体验页地址 | `session: "fresh"` 时每轮提问前导航到这里，等于开新对话；`continue` 不刷新 |
 | `timeoutMs` | `180000` | 单次等待预算；长任务可按需传 300000，但超时不再代表截断 |
 | `autoLaunch` | `true` | 端口不通时自动拉起 Chrome |
 | `appMode` | `true` | 用 `--app=` 起独立窗口 |
-| `autoThinking` | `true` | 每次发送前点亮「深度思考」。关掉更快，但复杂逻辑题容易答错 |
+| `autoThinking` | `false` | 未单独传 `thinking` 时的默认请求。默认关更快拿到正文和可恢复快照；可设 `true` 默认开，复杂算法、疑难排查也可单次传 `thinking:true`。实际是否生效以结果复读为准 |
 | `saveDir` | `~/.dsh/qwen-ai-chat/checkpoints` | 逐任务的正文快照目录；相对路径按工作目录解析，空串回到默认值。每个 DSH 任务用 `job-qwen-<uuid>` 命名，直接运行 CLI 时用 `manual-…` 或传入的 `jobId` |
 
-插件子进程 `tools/chat.mjs` 会先读完 stdin 的覆盖项（`cdpPort`、`profileDir`、`chromeExe`、`homeUrl`、`saveDir` 和三个开关），再按最终配置构造桥接和快照；所以手动验收也可以用独立端口和临时 profile、临时保存目录，不必占用共享的 9336 对话。`tools/chat.mjs` 也支持 `--save-dir <目录>` 直接指定快照目录。
+插件子进程 `tools/chat.mjs` 会先读完 stdin 的覆盖项（`cdpPort`、`profileDir`、`chromeExe`、`homeUrl`、`saveDir`、`autoThinking`、`session` 和启动开关），再按最终配置构造桥接和快照；所以手动验收也可以用独立端口和临时 profile、临时保存目录，不必占用共享的 9336 对话。`tools/chat.mjs` 也支持 `--save-dir <目录>` 指定快照目录；手动提问时 `--thinking on|off`（默认 `off`）和 `--session fresh|continue`（默认 `fresh`）分别对应上述两个逐轮选项。
+
+## 每轮会话与深度思考
+
+`session` 和 `thinking` 是逐轮选项，不是会粘到下一轮的隐藏状态。
+
+- **`session:"fresh"`（默认）**：每轮新 `prompt` 都先导航到体验页首页，等待输入框真正可见、可编辑、页面初始化完成，再按本轮设置配置深度思考并提交。默认不复用任何旧上下文；需要模型接着上一轮聊，要显式选择下面的 `continue`。
+- **`session:"continue"`**：不导航、不刷新，直接在当前页面的已完成会话里追加这次新提问。提交前会实时要求输入框可见可编辑、页面不忙、没有仍在途的回答流，并且上一轮读取到非空正常回答而非错误气泡；任一条件不满足就返回明确的代码化错误，**不偷偷刷新、不提交、不自动退回 fresh**。所以刚启动浏览器、刚刷新、刚失败、上一轮没产生可见回答或仍在生成时，`continue` 会失败；需要提供上下文时改用 `fresh` 并把原要求与已有原文/快照一并放入 `prompt`。`continue` 也不负责复活 `failed` 的任务、不读取磁盘快照来凭空补上下文，跨进程或浏览器重启后当前页没有会话就没有可续内容。
+- **`thinking: true/false`**：省略时取配置 `autoThinking`（当前默认 `false`）；显式传布尔值则单次覆盖配置。`true` 会找页面上可见的「深度思考」按钮并请求开启，`false` 请求关闭。结果同时报告 `thinking_requested`（这次想要什么）与 `thinking`（操作后的复核状态，如 `already-on` / `already-off` / `clicked-on` / `clicked-off` / `unverified-on` / `unverified-off` / `no-button`）。`unverified-*` 表示请求已发出但未确认页面状态真的切换，不能当作已生效；`no-button` 表示没确认到可操作按钮。日常普通改写、摘要不必默认打开；难推理再逐次开启。开启与否不会换成另一个访客身份，也不会绕过访客体验次数。
+- **CLI**：手动运行时用 `--thinking on|off`、`--session fresh|continue`，默认也是关思考、开新会话。stdin JSON 对应 `autoThinking`（布尔）与 `session`（`fresh` 或 `continue`）；非法值会在连接 Chrome 之前作为用法/参数错误拒绝。
+
+打开深度思考可能让首段可见正文等得更久，但不代表插件卡死或输出被截断：下面心跳中的「等待首段正文」正是用于区分这种状态与失败。原收集进程仍用同一条 CDP 连接，预算到期返回 `generating` 后继续收集，最终 `completed` 才给出稳定全文。
+
+## 只读心跳与访客额度
+
+`generating` 结果会附 `heartbeat` 与 `quota`；正常 `completed` 也附结束时重新核对的 `quota` 和原有 `usage`；`failed` 若桥接仍在则保留最后的 `heartbeat` 与 `quota`（例如 `CDP_STREAM_FAILED`、额度或只读预检失败）。从未连上或根本没有可用观测时不虚构这些字段，未知不等于额度充足或回答正常。
+
+**`heartbeat` 是回答进度的网络侧快照，不是思考正文。** 字段为 `phase`、`stream_active`、`sse_bytes`，观测到活动后才有 `idle_ms`：
+
+| `phase` | 含义 |
+|---|---|
+| `awaiting-submit` | 已登记提交意图，还没开始本轮回答流或看到正文 |
+| `awaiting-output` | `console4Json` 回答流在途但还没见可见正文；可能在深度思考，也可能只是服务端/页面缓冲，单靠心跳不能断言哪一种 |
+| `writing` | 已出现可见正文且回答流仍在接收 |
+| `finalizing` | 回答流已不在途，但页面还没确认稳定收尾；插件继续等待页面条件，不会仅凭心跳提前返回全文 |
+| `network-error` | 本轮回答流出现非主动取消的传输失败；之后仍给页面短暂宽限读取正式错误气泡，页面错误码优先 |
+| `unknown` | 当前没有足够信号判定 |
+
+`stream_active` 表示是否仍有本轮的 `console4Json` 回答流在 CDP 中在途；`sse_bytes` 只累计该回答流经 `Network.dataReceived` 观测到的字节（含协议/编码开销，不是可见正文字符数，也不是 token 数）；`idle_ms` 是距最近一次该流响应/数据/结束事件的毫秒数。它只读网络事件与已有可见正文长度，不读取、返回或写入折叠区里的灰色思考文本。后台收集期间约每秒刷新一次进度与额度，值都是最近一次上报的 snapshot，存在采样间隔和 CDP 事件延迟。
+
+示例（仅示意字段形状，不是实测数值）：
+
+```json
+{ "ok": true, "status": "generating", "job_id": "qwen-…",
+  "heartbeat": { "phase": "awaiting-output", "stream_active": true, "sse_bytes": 512, "idle_ms": 35 },
+  "quota": { "used": 7, "limit": 10, "remaining": 3, "exhausted": false, "source": "page_network" } }
+```
+
+**`quota` 是只读的访客体验次数估计。** 不额外用访客身份探测，只被动读取页面自己发出的额度查询响应（`/data/api.json` 中同时含 `xUmidNumber` 与 `limit` 的结果，得到 `used` / `limit` / `remaining`，来源含 `page_network`），并与页面可见的低额度/耗尽提示合并校正（来源加 `page_notice`）。若只有页面提示，字段可能不全，但不会把未知当成剩余充足。每次新提问前后都会只读页面核对；后台收集期间约每秒上报一次，也会先重新读取页面再发。它不是账户账单，页面改接口时可能只剩提示兜底。
+
+返回 schema 只开放 `used`、`limit`、`remaining`、`exhausted`、`source`；内部观察时间不暴露。渲染会显示剩余和已用次数，已知剩余不超过 5 时提醒次数已不多、避免无谓重试；耗尽时明确写已用完。收到额度信号时先看真实剩余，不要靠重复提交试探。
+
+## 代码化失败与不自动重试
+
+`error_code` 既可能是平台页面 bubble 的正式错误（如 `SSE_TRANSPORT`，并带 `request_id`），也可能是插件在提交前检查或网络层确认的专属代码。插件专属代码不会伪装成平台错误；`error_code` 会原样映射到工具结果和 `raw`，渲染包含错误码、真实额度和相应建议。
+
+| `error_code` | 含义与边界 |
+|---|---|
+| `VISITOR_QUOTA_EXHAUSTED` | 提交前或提交时额度/只读预检已确定访客次数用完。本次没有提交问题、没有消耗新的次数；消息会要求不要自动重试、切 cna 或换无痕/其它访客身份来绕过平台额度。额度恢复或用户自行登录后再由用户决定是否继续 |
+| `COMPOSER_READONLY` | 输入框不可编辑（`contenteditable=false` 或 `aria-readonly=true`），常见于访客额度耗尽尚未恢复或页面仍在初始化；不会点击发送。先看页面提示和 `quota`，恢复后由调用方决定重试 |
+| `PAGE_NOT_READY` | 输入框、模型配置/思考或发送按钮、页面初始化尚未就绪；可稍后改用 `fresh`，本次没有提交 |
+| `PAGE_BUSY` | 页面仍忙或仍有回答流在途；尤其 `continue` 不打断、不覆盖另一轮生成。可等其完成后续取/重试，或显式 `fresh` |
+| `PAGE_ERROR_STATE` | `continue` 发现上一轮仍是错误气泡，失败轮次上下文不能可靠续接；改用 `fresh` 并重发必要上下文和已保存片段 |
+| `NO_ACTIVE_CONVERSATION` | `continue` 发现当前页没有一轮正常可见回答可续；不偷偷导航或新建，改用 `fresh` |
+| `SEND_DISABLED` | 文字已进输入框但发送按钮被禁用，可能附件仍在解析或页面策略限制；没有点击发送，也不把原因误报成文件解析异常 |
+| `COMPOSER_EMPTY` | 注入后输入框仍空，可能只读、页面重置或仍在初始化；没有点击发送 |
+| `CDP_STREAM_FAILED` | 回答流在 CDP 传输层失败且宽限后仍无正式页面错误 bubble；包含底层网络错误说明，页面已有正式错误码时以后者为准 |
+
+以上失败不做自动重试，不自动换访客身份或绕过额度，也不自动把网络失败轮次交给模型「续写」。原任务若是后台失败仍按下面的规则保留已写快照；一次性调用方只应根据错误码决定等用户处理、改用 `fresh` 或补齐上下文，而不是盲目重发。
 
 ## 怎样判定回答真的写完
 
@@ -237,7 +297,22 @@ className 里有没有 `bg-neutral-100`。代价是页面换肤或改 Tailwind �
 ## 测试
 
 ```sh
-node --test tests/plugin.test.mjs
+npm test
 ```
 
-80 项，全部离线（不连 CDP）：配置合并、工具注册、输入/输出 schema、文件块拼装、路径校验、端口状态、SSE 在途跟踪、停止按钮探针、正文停顿不提前返回、等待到期返回 `generating`、原收集子进程后台续收、`job_id` 续取与结果缓存、usage 保留、误发「继续」/新 prompt 的覆盖保护、并发启动保护、显式取消、子进程崩溃/中止/UTF-8 跨块、SSE_TRANSPORT 页面错误解析和立即上报，以及 CLI 读完 stdin 最终配置后才构造桥接的时序回归、新任务同时携带 `prompt` 和 `jobId` 时必须提交而不是误走只读恢复的分流回归。快照新增覆盖：任务键清洗与防碰撞、逐次增长原子写入与单调不回退、最终全文权威覆盖及迟到错误不降级、interrupt 幂等并保留原文和真实错误元数据、Markdown/元数据写盘失败的 `save_error` 与恢复重试、只清本任务快照；`waitAnswer` / `poll` 在错误帧前保留最后正文、完成时写 `completed`，`ask` 回调带实时落盘信息；工具结果的保存字段映射与警告渲染、首次事件即失败仍带路径和错误码、后台失败保留快照并可缓存、完成备份另存、显式取消删快照；真实子进程夹具覆盖 `generating` 与立即/后续 `failed` 事件的保存字段与失败明细；`runScript` 收到同一后台任务的后续 `generating` 进度时会更新已交出的 stage，续取超时和未完成时的误发新 prompt 都返回最新的 `partial_chars` / `saved_chars`（不是首次的旧值），保存错误的出现与恢复也会同步反映；另检查 CLI 周期上报进度并在结束时清理定时器。真实失败路径回归会直接启动 `tools/chat.mjs`（不连接 CDP，`autoLaunch:false`），要求输出带 `status:"failed"` 的结构化 `result` 和真实错误，而不是让 `ReferenceError` 堆栈落到 stderr；这防止 `savedFields` 等失败上报代码被错误地限制在 `try` 作用域内，导致已经保存的正文和真实错误码都在失败时丢失。
+107 项自动测试，全部离线（不连 CDP、不向平台提交问题）：三组分别覆盖原插件契约与回归、桥接/页面优化、以及工具宿主层。原套件保留配置合并、工具注册、输入/输出 schema、文件块拼装、路径校验、端口状态、SSE 在途跟踪、停止按钮探针、正文稳定判定与等待到期返回 `generating`、原收集子进程后台续收、`job_id` 续取与结果缓存、usage 保留、误发「继续」/新 prompt 的覆盖保护、并发启动保护、显式取消、子进程崩溃/中止/UTF-8 跨块、SSE_TRANSPORT 页面错误解析，以及快照单调写入/原子替换/失败恢复/取消清理、真实子进程事件与最终失败路径、CLI 读 stdin 时序和新任务分流。新增覆盖：默认 `autoThinking:false` 与逐次 `thinking`、默认 `fresh` 与显式 `continue` 的健康会话/空会话/错误气泡/忙拒绝、`newChat` 就绪判据和只读/耗尽预检、提交前再次校验空框/禁用按钮/只读/忙且不点发送、额度响应解析与页面提示校正、心跳字节/阶段/失败与主动取消区别、`CDP_STREAM_FAILED` 宽限后及时失败和页面错误优先、深度思考按钮精确复读状态、结果白名单映射与渲染、`runScript` 对已交出 stage 的后续心跳/额度和最终结果更新，以及 `qwen_ai_status` 的页面健康/额度输出。以上自动测试全部离线，不连 CDP、不向平台发送真实提问；实机提交验收是另外单独执行的手工验收，见下。
+
+### 实机提交验收（2026-12-25）
+
+在专用 Chrome 的 CDP 9336 上通过真实插件工具提交四轮问题，起点为访客提示仅剩 4 次。四轮合计消耗 4 次，额度按 `17 → 18 → 19 → 20` 变化；没有登录、切换访客身份或更换浏览器配置。
+
+| 轮次 | 请求参数 | 实测结果 |
+| --- | --- | --- |
+| 1 | `fresh`、`thinking:false`、等待预算 4500 ms | 返回 `generating`：`finalizing`、流已收完不在途、SSE 已收 50992 字节、静默 808 ms、可见 291 字符，快照已落盘；额度 `used=17, limit=20, remaining=3`。用同一 `job_id` 续取得到完整 `1,2,…,100`，`truncated:false`，`thinking_requested:false`、实际 `already-off`；`usage` 为输入 100、输出 292、总计 392。完成后磁盘快照与最终正文一致。 |
+| 2 | `continue`、`thinking:false`、等待预算 1800 ms | `continue` 没有刷新页面，真实继续第一轮，返回 `generating`：`writing`、`stream_active:true`、SSE 已收 48862 字节、静默 111 ms、可见 235 字符。续取完成得到以 `98,99,100` 开头、随后从 `101` 一直到 `250` 的回答，证明沿用了上一轮上下文；`thinking_requested:false`、实际 `already-off`，额度 `used=18, remaining=2`，`usage` 输入 463、输出 610、总计 1073。 |
+| 3 | `continue`、`thinking:true`、等待预算 120000 ms | 在同一会话内当轮开启深度思考并完成：请求 `true`、实际复读 `clicked-on`，回答仅“好”，未混入隐藏思考；额度 `used=19, remaining=1`，`usage` 输入 1097、输出 13、总计 1110。 |
+| 4 | `continue`、`thinking:false`、等待预算 30000 ms | 同一页面上一轮开着深度思考，这一轮按参数关闭并提交：请求 `false`、实际复读 `clicked-off`，回答“1到100”，再次引用首轮范围；额度 `used=20, limit=20, remaining=0, exhausted:true`，`usage` 输入 1149、输出 6、总计 1155。 |
+
+四轮完成后的只读状态为额度耗尽、输入框当前不可编辑、页面交互不就绪。再以 `fresh`/`thinking:false` 发起一次额度负向预检：工具在输入或点击发送前返回 `ok:false, status:"failed", error_code:"VISITOR_QUOTA_EXHAUSTED"`，额度仍为 `used=20, remaining=0, exhausted:true`，没有自动重试或换身份。
+
+这次实测覆盖了真实 fresh 提交与完成、同页连续三轮 `continue`、逐轮开关真实点击与复读、`generating` 的 `writing` 与 `finalizing` 心跳、真实 SSE 字节计数、额度从网络响应更新、完成用量、快照与终稿一致性以及额度耗尽的提交前拦截。没有触发真实 `awaiting-output`/`network-error` 阶段，也没有在生成中、错误气泡、空会话或只读但未耗尽时实测 `continue` 的拒绝分支；这些仍由离线测试和夹具覆盖。

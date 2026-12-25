@@ -228,6 +228,56 @@ export function formatPageError(pageError) {
   return `千问 AI 平台生成失败：${message}（${bits.join('，')}）`
 }
 
+/** 代码化错误：让子进程→父进程→工具输出都能保留可判定的原因，而不是只能匹配中文文案。 */
+export function bridgeError(code, message, extra = {}) {
+  const err = new Error(message)
+  err.code = code
+  Object.assign(err, extra)
+  return err
+}
+
+/** 解析访客配额响应；不依赖某个固定层级，只找同时带 xUmidNumber 与 limit 的对象。 */
+export function parseQuotaFromResponse(text) {
+  let root = text
+  if (typeof text === 'string') {
+    const raw = text.trim()
+    if (!raw || !raw.includes('xUmidNumber')) return null
+    try { root = JSON.parse(raw) } catch { return null }
+  }
+  if (!root || typeof root !== 'object') return null
+  const num = (v) => {
+    if (v === null || v === undefined || v === '' || typeof v === 'boolean') return null
+    const n = Number(v)
+    return Number.isFinite(n) && n >= 0 ? n : null
+  }
+  let found = null
+  const seen = new Set()
+  const walk = (x) => {
+    if (!x || typeof x !== 'object' || seen.has(x)) return
+    seen.add(x)
+    if (!Array.isArray(x) && Object.prototype.hasOwnProperty.call(x, 'xUmidNumber')) {
+      const used = num(x.xUmidNumber)
+      const limit = num(x.limit ?? x.total ?? x.totalCount)
+      if (used !== null && limit !== null && limit > 0) {
+        found = { used, limit, remaining: Math.max(0, limit - used), exhausted: used >= limit, source: 'page_network' }
+      }
+    }
+    for (const v of Array.isArray(x) ? x : Object.values(x)) walk(v)
+  }
+  walk(root)
+  return found
+}
+
+/** 页面自己的额度提示（网络响应没抓到时的降级证据）。 */
+export function parseQuotaNotice(text) {
+  if (!text || typeof text !== 'string') return null
+  if (/访客(?:体验)?次数已用完|体验次数已用完|次数已用完|访客额度已用完|次数已达上限/.test(text)) {
+    return { remaining: 0, exhausted: true, source: 'page_notice' }
+  }
+  const m = text.match(/(?:仅剩|剩余|还剩)\s*(\d+)\s*次/)
+  return m ? { remaining: Number(m[1]), exhausted: Number(m[1]) === 0, source: 'page_notice' } : null
+}
+
 function pageFailure(pageError, checkpoint) {
   const err = new Error(formatPageError(pageError))
   err.pageError = pageError
@@ -247,17 +297,28 @@ export class QwenAiBridge {
     this.timeoutMs = options.timeoutMs ?? 180000
     this.autoLaunch = options.autoLaunch !== false
     this.appMode = options.appMode !== false
-    /** true = 每次发送前点亮输入框下方的「深度思考」。默认开：读代码要它想清楚。 */
-    this.autoThinking = options.autoThinking !== false
+    /** 本次调用是否开启「深度思考」。默认关：先拿到可见正文；难题可由调用方或配置显式开启。 */
+    this.autoThinking = options.autoThinking === true
     this.session = null
-    /** 是否已经订阅了 Network 事件（用量从 completion 响应体里读） */
+    /** 是否已经订阅了 Network 事件（用量、额度与网络活动都从这里只读观察） */
     this._usageCaptureStarted = false
     /** requestId → 正在跟踪的 console4Json 请求 */
     this._usageReqIds = new Map()
+    /** requestId → 已确认属于 getXUmidNumber 的请求 */
+    this._quotaReqIds = new Set()
+    /** 页面 getXUmidNumber 的最近一次响应，以及从 DOM 提示取得的降级证据 */
+    this._quotaLast = null
+    this._quotaNotice = null
     /** 在途的 console4Json 回答流（不含 OPTIONS 预检）：流没下载完，回答就不算结束 */
     this._activeAnswerStreams = new Set()
     /** 最近一次从响应体里解析出的 usage */
     this._usageLast = null
+    /** 本轮网络心跳：只记录字节数/时间，不读取、不落盘任何思考内容 */
+    this._answerBytes = 0
+    this._lastNetActivityAt = 0
+    this._answerStartedAt = 0
+    this._lastStreamFailure = null
+    this._submittedAt = 0
   }
 
   static defaultProfileDir() {
@@ -330,18 +391,56 @@ export class QwenAiBridge {
   async _onUsageEvent(msg) {
     if (!msg || !msg.method) return
     const id = msg.params?.requestId
+    const now = Date.now()
     if (msg.method === 'Network.requestWillBeSent') {
-      const url = String(msg.params?.request?.url || '')
-      const method = String(msg.params?.request?.method || '').toUpperCase()
-      if (!/console4Json/.test(url) || method === 'OPTIONS') return
+      const req = msg.params?.request || {}
+      const url = String(req.url || '')
+      const method = String(req.method || '').toUpperCase()
+      if (method === 'OPTIONS') return
+      // 访客配额查询：只关注页面自己发出的同源业务 API，并以其请求体里的方法名预筛。
+      if (/\/data\/api\.json(?:$|[?#])/.test(url) && String(req.postData || '').includes('getXUmidNumber')) {
+        this._quotaReqIds.add(id)
+        return
+      }
+      if (!/console4Json/.test(url)) return
+      if (this._activeAnswerStreams.size === 0) {
+        this._answerBytes = 0
+        this._answerStartedAt = now
+        this._lastStreamFailure = null
+      }
       this._usageReqIds.set(id, url)
       this._activeAnswerStreams.add(id)
+      this._lastNetActivityAt = now
+      return
+    }
+    if (msg.method === 'Network.responseReceived') {
+      if (this._activeAnswerStreams.has(id)) this._lastNetActivityAt = now
+      return
+    }
+    if (msg.method === 'Network.dataReceived') {
+      if (this._usageReqIds.has(id) || this._activeAnswerStreams.has(id)) {
+        const n = Number(msg.params?.dataLength ?? msg.params?.encodedDataLength ?? 0)
+        if (Number.isFinite(n) && n > 0) this._answerBytes += n
+        this._lastNetActivityAt = now
+      }
       return
     }
     if (msg.method === 'Network.loadingFinished') {
+      if (this._quotaReqIds.has(id)) {
+        this._quotaReqIds.delete(id)
+        try {
+          const r = await this.session.send('Network.getResponseBody', { requestId: id })
+          let text = r?.body || ''
+          if (r?.base64Encoded) text = Buffer.from(text, 'base64').toString('utf8')
+          const quota = parseQuotaFromResponse(text)
+          if (quota) this._quotaLast = { ...quota, capturedAt: Date.now() }
+        } catch { /* 响应体可能已回收；DOM 提示/后续刷新仍可兜底 */ }
+        return
+      }
       if (!this._usageReqIds.has(id)) return
       this._usageReqIds.delete(id)
       this._activeAnswerStreams.delete(id)
+      this._lastNetActivityAt = now
       let text = ''
       try {
         const r = await this.session.send('Network.getResponseBody', { requestId: id })
@@ -353,10 +452,75 @@ export class QwenAiBridge {
       return
     }
     if (msg.method === 'Network.loadingFailed') {
+      if (this._quotaReqIds.delete(id)) return
       if (!this._usageReqIds.has(id)) return
       this._usageReqIds.delete(id)
       this._activeAnswerStreams.delete(id)
+      this._lastNetActivityAt = now
+      const errorText = String(msg.params?.errorText || 'network error')
+      const canceled = Boolean(msg.params?.canceled) || /ERR_ABORTED/i.test(errorText)
+      if (!canceled) {
+        this._lastStreamFailure = { errorText, requestId: String(id || ''), detectedAt: now }
+      }
     }
+  }
+
+  /** 当前已知访客额度：Network 原始响应优先，DOM 低额度提示仅作降级。 */
+  readQuota() {
+    const notice = this._quotaNotice
+    const q = this._quotaLast ? { ...this._quotaLast } : null
+    if (notice && notice.exhausted) return { ...(q || {}), remaining: 0, exhausted: true, source: (q ? q.source + '+' : '') + 'page_notice' }
+    if (q && notice && Number.isFinite(Number(notice.remaining))) {
+      // 页面低额度数字会随每次消耗更新；若它比捕获响应更新，就以页面提示校正 used/remaining。
+      if (!q.capturedAt || !notice.observedAt || notice.observedAt >= q.capturedAt) {
+        const remaining = Math.max(0, Number(notice.remaining))
+        q.remaining = remaining
+        q.exhausted = remaining === 0
+        if (Number.isFinite(Number(q.limit))) q.used = Math.max(0, Number(q.limit) - remaining)
+        q.source = q.source + '+page_notice'
+      }
+      return q
+    }
+    if (q) return q
+    return notice ? { remaining: notice.remaining, exhausted: notice.exhausted, source: notice.source, capturedAt: notice.observedAt } : null
+  }
+
+  /** 重新只读页面提示再返回额度；用于一轮回答前后校正。 */
+  async refreshQuota() {
+    await this.readPageState()
+    return this.readQuota()
+  }
+
+  /** 是否已经确定额度耗尽（不能把“未知”当作耗尽）。 */
+  isQuotaExhausted() {
+    const rem = this.readQuota()?.remaining
+    return Number.isFinite(Number(rem)) && Number(rem) <= 0
+  }
+
+  /** 轻量心跳：只暴露阶段、字节数和静默时长，不读取或保存隐藏思考内容。 */
+  readHeartbeat({ visibleChars = 0, now = Date.now() } = {}) {
+    const active = this.isStreamActive()
+    const idleMs = this._lastNetActivityAt ? Math.max(0, now - this._lastNetActivityAt) : null
+    let phase = 'unknown'
+    if (this._lastStreamFailure && !active) phase = 'network-error'
+    else if (active) phase = visibleChars > 0 ? 'writing' : 'awaiting-output'
+    else if (this._submittedAt && !this._answerStartedAt) phase = 'awaiting-submit'
+    else if (this._answerStartedAt || this._submittedAt) phase = 'finalizing'
+    else if (visibleChars > 0) phase = 'writing'
+    return {
+      phase,
+      streamActive: active,
+      sseBytes: Math.max(0, this._answerBytes || 0),
+      ...(idleMs === null ? {} : { idleMs }),
+      ...(this._lastNetActivityAt ? { lastActivityAt: this._lastNetActivityAt } : {}),
+    }
+  }
+
+  /** 回答流在 CDP 层被重置时的格式化错误；页面若有错误码气泡，优先由 waitAnswer 抛出更精确的 pageError。 */
+  streamFailureError() {
+    const f = this._lastStreamFailure
+    if (!f) return null
+    return bridgeError('CDP_STREAM_FAILED', `千问回答流在传输层失败（${f.errorText || 'network error'}，CDP requestId=${f.requestId || '未知'}）；页面若随后显示错误码，以页面错误为准。`, { networkError: f.errorText })
   }
 
   /** 是否还有本轮回答的 SSE 流在途。 */
@@ -367,7 +531,14 @@ export class QwenAiBridge {
   /** 清掉上一轮留下的用量，以及上一次提交可能残留的在途流标记。 */
   async resetUsage() {
     this._usageLast = null
+    this._usageReqIds.clear()
     this._activeAnswerStreams.clear()
+    this._answerBytes = 0
+    this._lastNetActivityAt = 0
+    this._answerStartedAt = 0
+    this._lastStreamFailure = null
+    this._submittedAt = 0
+    // 访客额度不随单轮 usage 清零：它属于整个访客身份，且可能在提交前就已捕获。
   }
 
   /**
@@ -402,10 +573,7 @@ export class QwenAiBridge {
 
   /** 输入框是否已渲染。 */
   async hasComposer() {
-    return await this.session.evaluate(`(() => {
-      const el = document.querySelector('${COMPOSER_SEL}')
-      return !!(el && el.getBoundingClientRect().width > 0)
-    })()`).catch(() => false)
+    return Boolean((await this.readPageState()).composerVisible)
   }
 
   /** 现在的页面地址。 */
@@ -414,24 +582,104 @@ export class QwenAiBridge {
   }
 
   /**
+   * 只读盘点页面是否真的可交互。
+   * 单看输入框可见不够：额度耗尽时它仍在，但 contenteditable=false / aria-readonly=true。
+   * 返回可编辑性、发送按钮、正在生成、初始化是否结束、低额度提示等，全部来自页面实时状态。
+   */
+  async readPageState() {
+    const raw = await this.session.evaluate(`(() => {
+      const vis = (el) => {
+        if (!el || typeof el.getBoundingClientRect !== 'function') return false
+        const r = el.getBoundingClientRect()
+        const cs = getComputedStyle(el)
+        return r.width > 0 && r.height > 0 && cs.display !== 'none' && cs.visibility !== 'hidden'
+      }
+      const buttons = [...document.querySelectorAll('button, [role=\"button\"]')].filter(vis)
+      const comp = document.querySelector('.composer-editable') || [...document.querySelectorAll('[contenteditable]')].find(vis)
+      const composerVisible = vis(comp)
+      const editable = composerVisible && comp.getAttribute('contenteditable') === 'true' && comp.getAttribute('aria-readonly') !== 'true' && !comp.disabled
+      const send = buttons.find((el) => (el.getAttribute('aria-label') || '') === '发送消息') || [...document.querySelectorAll('button[aria-label=\"发送消息\"]')].find(vis)
+      let notices = [...document.querySelectorAll('.composer-notice')].filter(vis).map((el) => (el.innerText || '').trim()).filter(Boolean)
+      if (!notices.length) {
+        notices = (document.body.innerText || '').split('\\n').map((x) => x.trim()).filter((x) => /访客.{0,10}(次数|额度)|仅剩\\s*\\d+\\s*次|次数已用完/.test(x))
+      }
+      const notice = notices.join('\\n')
+      const busy = buttons.some((el) => /停止(生成|回答|输出|回复)/.test([el.getAttribute('title') || '', el.getAttribute('aria-label') || '', (el.innerText || '').trim().slice(0, 20)].join(' ')))
+      const bodyText = document.body.innerText || ''
+      return JSON.stringify({
+        available: true,
+        composerVisible,
+        editable,
+        contentEditable: comp ? String(comp.getAttribute('contenteditable')) : '',
+        ariaReadonly: comp ? String(comp.getAttribute('aria-readonly')) : '',
+        inputChars: (comp?.innerText || '').trim().length,
+        sendVisible: Boolean(send && vis(send)),
+        sendDisabled: send ? Boolean(send.disabled || send.getAttribute('aria-disabled') === 'true') : true,
+        busy,
+        loading: bodyText.includes('模型配置加载中'),
+        modelReady: buttons.some((el) => /Qwen4-Max/.test(el.innerText || '')),
+        thinkingAvailable: buttons.some((el) => (el.textContent || '').trim() === '深度思考'),
+        notice,
+      })
+    })()`).catch(() => null)
+    if (!raw) return { available: false, composerVisible: false, editable: false }
+    try {
+      const state = JSON.parse(raw)
+      const noticeQuota = parseQuotaNotice(state.notice || '')
+      this._quotaNotice = noticeQuota ? { ...noticeQuota, observedAt: Date.now() } : null
+      return { ...state, ...(noticeQuota ? { quotaNotice: noticeQuota } : {}) }
+    } catch { return { available: false, composerVisible: false, editable: false } }
+  }
+
+  quotaError(quota = this.readQuota()) {
+    const q = { ...(quota || {}), remaining: 0, exhausted: true }
+    const amount = Number.isFinite(Number(q.used)) && Number.isFinite(Number(q.limit)) ? `（已用 ${q.used} / ${q.limit}）` : ''
+    return bridgeError('VISITOR_QUOTA_EXHAUSTED', `千问访客体验次数已用完${amount}。请登录以解锁更多额度，或等待访客额度恢复；不要自动重试、切 cna/无痕身份来绕过额度。`, { quota: q })
+  }
+
+  /** 提交前/续问前的统一只读门禁；不注入文字、不点击、不消耗额度。 */
+  async assertReadyForInput({ allowBusy = false } = {}) {
+    const state = await this.readPageState()
+    if (!state.available || !state.composerVisible) {
+      throw bridgeError('PAGE_NOT_READY', '千问页面还没有可用的输入框：页面可能未初始化完成或已离开对话页，请稍后重试 fresh 会话。')
+    }
+    const quota = this.readQuota()
+    if (state.quotaNotice?.exhausted || this.isQuotaExhausted()) throw this.quotaError(quota)
+    if (!state.editable) {
+      throw bridgeError('COMPOSER_READONLY', `千问输入框当前不可编辑（contenteditable=${state.contentEditable || '未知'}，aria-readonly=${state.ariaReadonly || '未知'}）；常见原因是访客额度耗尽或尚未初始化完成，本次没有发送任何内容。`, { pageState: state })
+    }
+    if (state.loading || !state.modelReady || !state.thinkingAvailable || !state.sendVisible) {
+      throw bridgeError('PAGE_NOT_READY', '千问页面尚未完成交互初始化（模型配置/思考按钮/发送按钮还未齐），本次没有发送任何内容。')
+    }
+    if (state.busy && !allowBusy) {
+      throw bridgeError('PAGE_BUSY', '千问页面正在生成一轮不属于本次续问的回答；session=continue 不会打断或覆盖它，请等待完成或改用 fresh。')
+    }
+    return state
+  }
+
+  /**
    * 开一个干净对话。
-   *
    * 这个体验页是单会话：没有历史列表，也没有「新建」按钮，刷新就是新对话。
-   *
-   * 导航偶尔会落到 Chrome 的错误页（`chrome-error://chromewebdata/`，实测过一次，
-   * 重试就恢复了），所以这里认那个 URL 并立刻重来一轮，而不是干等到超时。
+   * 导航偶尔会落到 Chrome 的错误页（chrome-error://chromewebdata/），认那个 URL 并重来一轮。
+   * 后台标签可能被浏览器节流：先 bringToFront；只有真正可输入的界面才算就绪，绝不在只读时继续灌字。
    */
   async newChat({ timeoutMs = 45000 } = {}) {
     for (let attempt = 0; attempt < 2; attempt++) {
+      await this.session.send('Page.bringToFront').catch(() => {})
       await this.session.send('Page.navigate', { url: this.homeUrl }).catch(() => {})
       const deadline = Date.now() + Math.floor(timeoutMs / 2)
       while (Date.now() < deadline) {
-        await sleep(500)
+        await sleep(400)
         if (/^chrome-error:/.test(await this.currentUrl())) break
-        if (await this.hasComposer()) {
-          await sleep(800)
-          return true
+        const state = await this.readPageState()
+        if (!state.available || !state.composerVisible || state.loading || !state.modelReady || !state.thinkingAvailable || !state.sendVisible) continue
+        // 页面已画出交互骨架；此时若是只读或明确耗尽，立即给出可判定的原因，不干等到超时。
+        if (state.quotaNotice?.exhausted || this.isQuotaExhausted()) throw this.quotaError(this.readQuota())
+        if (!state.editable) {
+          throw bridgeError('COMPOSER_READONLY', `千问输入框加载完成后仍不可编辑（contenteditable=${state.contentEditable || '未知'}，aria-readonly=${state.ariaReadonly || '未知'}）；请检查页面提示或把浏览器切到前台后重试。`, { pageState: state })
         }
+        await sleep(300)
+        return true
       }
     }
     return false
@@ -484,14 +732,17 @@ export class QwenAiBridge {
 
   /**
    * 读「深度思考」当前是否开着。
-   *
-   * 按钮没有 aria-pressed / aria-checked，只能看 class：开着时带
-   * `bg-neutral-100 text-primary-550`，关着时是 `text-neutral-550`。
-   * @returns {Promise<boolean|null>} null = 页面上找不到这个按钮
+   * 按钮没有 aria-pressed / aria-checked，只能看可见按钮的 class：
+   * 开着时带 bg-neutral-100，关着时不是。
+   * @returns {Promise<boolean|null>} null = 页面上找不到可见按钮或探测失败
    */
   async thinkingOn() {
     const r = await this.session.evaluate(`(() => {
-      const b = [...document.querySelectorAll('button')].find((x) => (x.textContent || '').trim() === '深度思考')
+      const vis = (el) => {
+        const r = el.getBoundingClientRect()
+        return r.width > 0 && r.height > 0 && getComputedStyle(el).visibility !== 'hidden'
+      }
+      const b = [...document.querySelectorAll('button')].find((x) => vis(x) && (x.textContent || '').trim() === '深度思考')
       if (!b) return null
       return (b.className || '').toString().includes('bg-neutral-100')
     })()`).catch(() => null)
@@ -499,25 +750,33 @@ export class QwenAiBridge {
   }
 
   /**
-   * 摆正「深度思考」开关。
+   * 摆正「深度思考」开关，并复读确认点击是否真的生效。
    * @param {boolean} on
-   * @returns {Promise<'already'|'clicked'|'no-button'>}
+   * @returns {Promise<'already-on'|'already-off'|'clicked-on'|'clicked-off'|'unverified-on'|'unverified-off'|'no-button'>}
    */
   async setThinking(on) {
+    const target = Boolean(on)
     for (let i = 0; i < 20; i++) {
       if ((await this.thinkingOn()) !== null) break
       await sleep(400)
     }
     const cur = await this.thinkingOn()
     if (cur === null) return 'no-button'
-    if (cur === Boolean(on)) return 'already'
+    if (cur === target) return target ? 'already-on' : 'already-off'
     await this.session.evaluate(`(() => {
-      const b = [...document.querySelectorAll('button')].find((x) => (x.textContent || '').trim() === '深度思考')
+      const vis = (el) => {
+        const r = el.getBoundingClientRect()
+        return r.width > 0 && r.height > 0 && getComputedStyle(el).visibility !== 'hidden'
+      }
+      const b = [...document.querySelectorAll('button')].find((x) => vis(x) && (x.textContent || '').trim() === '深度思考')
       if (b) b.click()
       return true
     })()`).catch(() => {})
     await sleep(600)
-    return 'clicked'
+    let after = await this.thinkingOn()
+    if (after !== target) { await sleep(800); after = await this.thinkingOn() }
+    if (after === target) return target ? 'clicked-on' : 'clicked-off'
+    return target ? 'unverified-on' : 'unverified-off'
   }
 
   /**
@@ -529,6 +788,19 @@ export class QwenAiBridge {
    * 所以这里先 el.click()，没效果再退回鼠标事件兜底。
    */
   async submit() {
+    // 注入/清空之后、点击之前再验一次真实状态。特别是输入框不可编辑时，
+    // clearComposer/type 会“操作成功但没有字进去”，最后只剩模糊的发送按钮禁用报错。
+    const state = await this.readPageState()
+    if (!state.available || !state.composerVisible) {
+      throw bridgeError('PAGE_NOT_READY', '提交前发现千问页面没有可用输入框；本次没有点击发送。')
+    }
+    if (state.quotaNotice?.exhausted || this.isQuotaExhausted()) throw this.quotaError(this.readQuota())
+    if (!state.editable) {
+      throw bridgeError('COMPOSER_READONLY', `千问输入框当前不可编辑（contenteditable=${state.contentEditable || '未知'}，aria-readonly=${state.ariaReadonly || '未知'}）；文字没有真正进入输入框，本次没有点击发送。常见原因是访客额度耗尽或页面仍在初始化。`, { pageState: state })
+    }
+    if (state.busy) throw bridgeError('PAGE_BUSY', '千问正在生成回答，提交前发现页面忙；本次没有再次点击发送。')
+    if (state.loading || !state.sendVisible) throw bridgeError('PAGE_NOT_READY', '千问页面还没准备好提交（初始化中或发送按钮不可见）。')
+    if (!state.inputChars) throw bridgeError('COMPOSER_EMPTY', '输入框在注入后仍为空：页面可能忽略了这次输入（只读、仍在初始化或被页面重置）；本次没有点击发送。', { pageState: state })
     const btn = await this.session.evaluate(`(() => {
       const el = document.querySelector('${SEND_SEL}')
       if (!el) return null
@@ -541,9 +813,10 @@ export class QwenAiBridge {
       }
     })()`).catch(() => null)
     if (!btn) throw new Error('找不到发送按钮（页面结构可能变了）')
-    if (btn.disabled) throw new Error('发送按钮是禁用的：输入框可能是空的，或附件还在解析')
+    if (btn.disabled) throw bridgeError('SEND_DISABLED', '发送按钮是禁用的：输入框已有文字，但可能附件还在解析、内容不满足校验或页面策略禁止发送；本次没有点击发送。', { pageState: state })
 
     const before = await this.readAnswer()
+    this._submittedAt = Date.now()
     await this.session.evaluate(`(() => {
       const b = document.querySelector('${SEND_SEL}')
       if (b) b.click()
@@ -715,6 +988,13 @@ export class QwenAiBridge {
       // 先落盘这一轮看到的正文，再处理错误：即使页面随后把正文替换成错误提示，快照也已在磁盘。
       if (checkpoint && count > baselineCount && text) checkpoint.update(text)
       if (pageError && count > baselineCount) throw pageFailure(pageError, checkpoint)
+      // CDP 已看到非主动取消的传输失败：给页面一点时间画出带错误码的气泡（上面优先取更精确的 pageError）；
+      // 若它没有画出来，也不干等到总预算耗尽。
+      if (this._lastStreamFailure && !this.isStreamActive() && Date.now() - this._lastStreamFailure.detectedAt >= 1200) {
+        const err = this.streamFailureError()
+        if (checkpoint && typeof checkpoint.interrupt === 'function') { checkpoint.interrupt(err); err.checkpoint = checkpoint.info() }
+        throw err
+      }
       if (count <= baselineCount || !text) {
         lastText = text
         stableSince = 0
@@ -742,6 +1022,11 @@ export class QwenAiBridge {
     if (checkpoint && final.count > baselineCount && final.text) checkpoint.update(final.text)
     if (final.error && final.count > baselineCount) throw pageFailure(final.error, checkpoint)
     const partialText = final.count > baselineCount && final.text ? final.text : lastText
+    if (this._lastStreamFailure && !this.isStreamActive()) {
+      const err = this.streamFailureError()
+      if (checkpoint && typeof checkpoint.interrupt === 'function') { checkpoint.interrupt(err); err.checkpoint = checkpoint.info() }
+      throw err
+    }
     const busy = this.isStreamActive() || (await this.isGenerating())
     if (busy || partialText) {
       return {
@@ -749,6 +1034,7 @@ export class QwenAiBridge {
         text: partialText || '',
         partialChars: (partialText || '').length,
         seconds: (Date.now() - started) / 1000,
+        heartbeat: this.readHeartbeat({ visibleChars: (partialText || '').length }),
       }
     }
     const err = new Error(
@@ -768,8 +1054,9 @@ export class QwenAiBridge {
    * files 里的文件会被**读成文本注入消息**，而不是走平台的附件上传——
    * 因为上传只把摘要给模型，看不到全文。
    */
-  async ask({ prompt, files = [], timeoutMs = this.timeoutMs, newChat = true, onGenerating = null, pollMs = 700, settleMs = 2500, checkpoint = null } = {}) {
+  async ask({ prompt, files = [], timeoutMs = this.timeoutMs, newChat = true, thinking = this.autoThinking, onGenerating = null, pollMs = 700, settleMs = 2500, checkpoint = null } = {}) {
     const t0 = Date.now()
+    const wantThinking = Boolean(thinking)
     if (!prompt || !String(prompt).trim()) throw new Error('prompt 不能为空')
 
     const block = buildFileBlock(files)
@@ -792,20 +1079,23 @@ export class QwenAiBridge {
       }
       const ok = await this.newChat()
       if (!ok) throw new Error('没能打开对话页（页面可能卡住或加载失败）')
-    } else if (!(await this.hasComposer())) {
-      throw new Error('当前页面没有输入框，可能不在对话页')
+    } else {
+      // continue 不清页面、不导航，只读确认这一页确实有可续的上一轮；任何异常都不假装记得。
+      await this.assertReadyForInput()
+      if (this.isStreamActive()) throw bridgeError('PAGE_BUSY', '千问仍有一条回答流在接收；session=continue 不会打断或覆盖它，请等待完成或改用 fresh。')
+      const prior = await this.readAnswer()
+      if (prior.error) {
+        throw bridgeError('PAGE_ERROR_STATE', `上一轮页面仍停在错误状态（${formatPageError(prior.error)}）；session=continue 无法保证保留失败轮次的上下文。请改用 session=fresh，并把原要求和已保存片段一并重发。`, { pageError: prior.error })
+      }
+      if (!prior.count) throw bridgeError('NO_ACTIVE_CONVERSATION', '当前页面没有上一轮对话可续（可能刚刷新或导航过）。请改用 session=fresh；session=continue 不会偷偷新建会话。')
     }
 
     const before = await this.readAnswer()
     await this.clearComposer()
 
-    // newChat() 会重新导航整页，开关状态跟着页面一起重置，所以每次都要摆一次。
-    let thinking = 'skipped'
-    if (this.autoThinking) {
-      thinking = await this.setThinking(true).catch(() => 'error')
-    } else {
-      await this.setThinking(false).catch(() => {})
-    }
+    // newChat() 会重新导航整页，开关状态跟着页面一起重置；显式按本次调用（或配置）设定并复读。
+    let thinkingStatus = 'skipped'
+    try { thinkingStatus = await this.setThinking(wantThinking) } catch { thinkingStatus = 'error' }
 
     await this.type(message)
     await this.resetUsage()
@@ -814,9 +1104,11 @@ export class QwenAiBridge {
     let waited = await this.waitAnswer({ baselineCount: before.count, timeoutMs, pollMs, settleMs, checkpoint })
     if (waited.status === 'generating') {
       const partialChars = waited.partialChars ?? waited.text.length
+      const quotaDuring = await this.refreshQuota().catch(() => this.readQuota())
       if (typeof onGenerating === 'function') {
         // 收集进程：只报告“还在生成”，随后在同一连接上继续等，不能退出或重发。
-        await onGenerating({ partialChars, seconds: (Date.now() - t0) / 1000, checkpoint: checkpoint?.info?.() })
+        const hb = waited.heartbeat || this.readHeartbeat({ visibleChars: partialChars })
+        await onGenerating({ partialChars, seconds: (Date.now() - t0) / 1000, checkpoint: checkpoint?.info?.(), heartbeat: hb, quota: quotaDuring })
         waited = await this.waitAnswer({
           baselineCount: before.count,
           timeoutMs: Number.POSITIVE_INFINITY,
@@ -833,13 +1125,17 @@ export class QwenAiBridge {
           injectedBytes: block.bytes,
           files: block.names,
           messageChars: message.length,
-          thinking,
+          thinking: thinkingStatus,
+          thinkingRequested: wantThinking,
+          heartbeat: waited.heartbeat || this.readHeartbeat({ visibleChars: partialChars }),
+          ...(quotaDuring ? { quota: quotaDuring } : {}),
           ...(checkpoint ? { checkpoint: checkpoint.info() } : {}),
         }
       }
     }
     // 本轮 SSE 响应里的 token 统计（页面 hook 抄下来的）
     const usage = await this.readUsage().catch(() => null)
+    const quotaFinal = await this.refreshQuota().catch(() => this.readQuota())
     return {
       status: 'completed',
       answer: waited.text,
@@ -848,8 +1144,10 @@ export class QwenAiBridge {
       injectedBytes: block.bytes,
       files: block.names,
       messageChars: message.length,
-      thinking,
+      thinking: thinkingStatus,
+      thinkingRequested: wantThinking,
       ...(usage ? { usage } : {}),
+      ...(quotaFinal ? { quota: quotaFinal } : {}),
     }
   }
 
@@ -895,13 +1193,15 @@ export class QwenAiBridge {
             truncated: false,
             seconds: (Date.now() - started) / 1000,
             usage,
+            ...(this.readQuota() ? { quota: this.readQuota() } : {}),
           }
         }
       }
       const at = Date.now()
       if (at >= reportAt) {
+        const quotaNow = await this.refreshQuota().catch(() => this.readQuota())
         if (typeof onGenerating === 'function') {
-          await onGenerating({ partialChars: latest.length, seconds: (at - started) / 1000, checkpoint: checkpoint?.info?.() })
+          await onGenerating({ partialChars: latest.length, seconds: (Date.now() - started) / 1000, checkpoint: checkpoint?.info?.(), heartbeat: this.readHeartbeat({ visibleChars: latest.length, now: Date.now() }), quota: quotaNow })
           reportAt = Date.now() + reportEvery
           continue
         }
@@ -910,6 +1210,8 @@ export class QwenAiBridge {
           partialChars: latest.length,
           seconds: (at - started) / 1000,
           text: latest,
+          heartbeat: this.readHeartbeat({ visibleChars: latest.length, now: Date.now() }),
+          ...(quotaNow ? { quota: quotaNow } : {}),
           ...(checkpoint ? { checkpoint: checkpoint.info() } : {}),
         }
       }
@@ -917,7 +1219,7 @@ export class QwenAiBridge {
     }
   }
 
-  /** 状态快照。 */
+  /** 状态快照：CDP/页面存在性，外加只读的页面健康与已知访客额度。 */
   async status() {
     const alive = await isCdpAlive(this.port)
     const out = {
@@ -933,9 +1235,24 @@ export class QwenAiBridge {
       const page = targets.find((t) => t.type === 'page' && /qianwenai\.com/.test(t.url || ''))
       out.pageFound = Boolean(page)
       if (page) out.url = page.url
+      if (page) {
+        // 只 attach 并读取 DOM/已发生的 Network 事件，不导航、不提问、不切按钮。
+        await this.connect()
+        const state = await this.readPageState()
+        const quota = this.readQuota()
+        if (quota) out.quota = quota
+        if (state.available) {
+          out.composerVisible = Boolean(state.composerVisible)
+          out.composerEditable = Boolean(state.editable)
+          out.generating = Boolean(state.busy)
+          out.thinkingAvailable = Boolean(state.thinkingAvailable)
+          out.pageReady = Boolean(state.composerVisible && state.editable && !state.loading && state.modelReady && state.thinkingAvailable && state.sendVisible)
+          if (state.notice) out.pageNotice = String(state.notice).slice(0, 500)
+        }
+      }
     } catch (e) {
       out.error = e?.message || String(e)
-    }
+    } finally { this.close() }
     return out
   }
 }

@@ -24,6 +24,8 @@ const HELP = `用法:
   --prompt <文本>        要问的内容
   --file <绝对路径>      随附文件，可重复；文件内容会被读进消息（不是上传）
   --timeout <毫秒>       单次等待预算（默认 180000）；到期仍在生成会继续等，不会丢答案
+  --thinking <on|off>    本次是否开启深度思考（默认 off；on 适合复杂推理）
+  --session <模式>       新 prompt：fresh（默认，刷新成新会话）或 continue（沿用当前健康会话）
   --cdp <端口>           CDP 调试端口（默认 ${DEFAULT_PORT}）
   --cdp-port <端口>      同 --cdp
   --exe <路径>           Chrome 主程序
@@ -38,10 +40,11 @@ const opts = {
   prompt: '',
   files: [],
   timeoutMs: 180000,
+  session: 'fresh',
   cdp: DEFAULT_PORT,
   exe: DEFAULT_CHROME,
   site: DEFAULT_HOME,
-  autoThinking: true,
+  autoThinking: false,
   autoLaunch: true,
   appMode: true,
   profileDir: '',
@@ -59,6 +62,8 @@ for (let i = 0; i < argv.length; i++) {
     case '--prompt': opts.prompt = argv[++i] ?? ''; break
     case '--file': opts.files.push(argv[++i]); break
     case '--timeout': opts.timeoutMs = Number(argv[++i]) || opts.timeoutMs; break
+    case '--thinking': { const v = String(argv[++i] ?? '').toLowerCase(); if (!['on', 'true', '1', 'off', 'false', '0'].includes(v)) { console.error('--thinking 只接受 on/off'); process.exit(2) } opts.autoThinking = v === 'on' || v === 'true' || v === '1'; break }
+    case '--session': { const v = String(argv[++i] ?? ''); if (!['fresh', 'continue'].includes(v)) { console.error('--session 只接受 fresh 或 continue'); process.exit(2) } opts.session = v; break }
     case '--cdp': case '--cdp-port': opts.cdp = Number(argv[++i]) || DEFAULT_PORT; break
     case '--exe': opts.exe = argv[++i]; break
     case '--site': opts.site = argv[++i]; break
@@ -128,6 +133,7 @@ try {
     if (typeof j.profileDir === 'string' && j.profileDir.trim()) opts.profileDir = j.profileDir.trim()
     if (typeof j.saveDir === 'string' && j.saveDir.trim()) opts.saveDir = j.saveDir.trim()
     if (j.autoThinking !== undefined) opts.autoThinking = Boolean(j.autoThinking)
+    if (j.session !== undefined) { if (!['fresh', 'continue'].includes(j.session)) throw new Error('session 只能是 fresh 或 continue'); opts.session = j.session }
     if (j.autoLaunch !== undefined) opts.autoLaunch = Boolean(j.autoLaunch)
     if (j.appMode !== undefined) opts.appMode = Boolean(j.appMode)
   }
@@ -147,23 +153,32 @@ try {
     dir: opts.saveDir || DEFAULT_CHECKPOINT_DIR,
     jobId: opts.jobId || `manual-${process.pid}-${Date.now()}`,
   })
-  const onGenerating = async ({ partialChars, seconds, checkpoint: cp }) => {
+  const onGenerating = async ({ partialChars, seconds, checkpoint: cp, heartbeat }) => {
     const disk = savedFields(cp || checkpoint.info())
+    const hb = heartbeat || bridge.readHeartbeat({ visibleChars: partialChars })
+    const quota = bridge.readQuota()
+    const telemetry = { ...(hb ? { heartbeat: hb } : {}), ...(quota ? { quota } : {}) }
     if (opts.streaming) {
-      stage({ type: 'generating', jobId: opts.jobId, partialChars, seconds, ...disk })
+      stage({ type: 'generating', jobId: opts.jobId, partialChars, seconds, ...disk, ...telemetry })
       // 首次预算到期后本进程仍在原连接上收集；周期性把快照进度报给父进程，
       // 否则模型用 job_id 续取时只能看到第一次 generating 的旧进度。
       if (!progressTimer) {
         progressSince = Date.now() - seconds * 1000
         progressTimer = setInterval(() => {
-          const info = checkpoint.info()
-          stage({ type: 'generating', jobId: opts.jobId, partialChars: info.chars, seconds: (Date.now() - progressSince) / 1000, ...savedFields(info) })
+          const tick = async () => {
+            await bridge.refreshQuota().catch(() => {})
+            if (!progressTimer) return
+            const info = checkpoint.info()
+            const liveQuota = bridge.readQuota()
+            stage({ type: 'generating', jobId: opts.jobId, partialChars: info.chars, seconds: (Date.now() - progressSince) / 1000, ...savedFields(info), heartbeat: bridge.readHeartbeat({ visibleChars: info.chars }), ...(liveQuota ? { quota: liveQuota } : {}) })
+          }
+          tick().catch(() => {})
         }, 1000)
         progressTimer.unref?.()
       }
     } else {
-      process.stderr.write(`…已等待 ${seconds.toFixed(1)}s，千问仍在生成（可见 ${partialChars} 字符）；继续等待同一回答，不重发。` +
-        (disk.saved_path ? ` 已落盘 ${disk.saved_chars} 字符：${disk.saved_path}` : '') + '\n')
+      process.stderr.write(`…已等待 ${seconds.toFixed(1)}s，千问仍在生成（可见 ${partialChars} 字符，阶段 ${hb.phase}，SSE ${hb.sseBytes} 字节）；继续等待同一回答，不重发。` +
+        (disk.saved_path ? ` 已落盘 ${disk.saved_chars} 字符：${disk.saved_path}` : '') + (quota?.remaining !== undefined ? ` 访客额度剩 ${quota.remaining} 次。` : '') + '\n')
     }
   }
 
@@ -179,6 +194,8 @@ try {
       timeoutMs: opts.timeoutMs,
       onGenerating,
       checkpoint,
+      thinking: opts.autoThinking,
+      newChat: opts.session !== 'continue',
     })
   } else if (mode === 'poll') {
     await bridge.connect()
@@ -203,6 +220,9 @@ try {
     injected_bytes: r.injectedBytes,
     message_chars: r.messageChars,
     thinking: r.thinking,
+    thinking_requested: r.thinkingRequested,
+    ...(r.heartbeat ? { heartbeat: r.heartbeat } : {}),
+    ...(r.quota ? { quota: r.quota } : {}),
     usage: r.usage,
     ...disk,
   }
@@ -213,6 +233,8 @@ try {
   checkpoint?.interrupt(e)
   const disk = savedFields(checkpoint?.info())
   const page = e?.pageError
+  const failureQuota = e?.quota || bridge?.readQuota?.()
+  const failureHeartbeat = bridge?.readHeartbeat ? bridge.readHeartbeat({ visibleChars: checkpoint?.info?.().savedChars || 0 }) : null
   const failed = {
     type: 'result',
     jobId: opts.jobId || null,
@@ -220,8 +242,10 @@ try {
     status: 'failed',
     error,
     ...disk,
-    ...(page?.code ? { error_code: String(page.code) } : {}),
-    ...(page?.requestId ? { request_id: String(page.requestId) } : {}),
+    ...(page?.code || e?.code ? { error_code: String(page?.code || e.code) } : {}),
+    ...(page?.requestId || e?.requestId ? { request_id: String(page?.requestId || e.requestId) } : {}),
+    ...(failureQuota ? { quota: failureQuota } : {}),
+    ...(failureHeartbeat ? { heartbeat: failureHeartbeat } : {}),
   }
   if (opts.streaming) stage(failed)
   else { const { type: _type, ...plain } = failed; out(plain) }

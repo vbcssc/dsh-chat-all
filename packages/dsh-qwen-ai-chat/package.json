@@ -29,7 +29,7 @@
   ],
   "scripts": {
     "chat": "node tools/chat.mjs",
-    "test": "node --test tests/plugin.test.mjs"
+    "test": "node --test tests/plugin.test.mjs tests/optimizations.test.mjs tests/optimizations-tool.test.mjs"
   },
   "engines": {
     "node": ">=22"

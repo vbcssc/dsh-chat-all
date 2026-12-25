@@ -167,8 +167,8 @@
         autoLaunch: true
         # 用 --app=<homeUrl> 起成独立应用窗口（无地址栏、无标签页）
         appMode: true
-        # 每次发送前点亮输入框下方的「深度思考」。默认开：读代码要它先想清楚再答。关掉会快一些，但复杂逻辑题容易答错。
-        autoThinking: true
+        # 每次发送前是否点亮输入框下方的「深度思考」。默认关：更快拿到可见正文和快照，适合日常代码和文本；复杂算法或疑难推理可在单次调用传 thinking: true（或把这项配置设为 true）开启。开启与否不改变访客次数，实际状态以结果中的 thinking 为准。
+        autoThinking: false
 
 # from ../dsh-stepfun-chat
 # Step 5（studio.stepfun.com）任务式，端口 9338

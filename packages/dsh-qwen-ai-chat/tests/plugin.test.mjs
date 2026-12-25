@@ -33,13 +33,14 @@ test('resolveConfig 给出可用默认值', () => {
   assert.equal(c.timeoutMs, 180000)
   assert.equal(c.autoLaunch, true)
   assert.equal(c.appMode, true)
-  assert.equal(c.autoThinking, true)
+  assert.equal(c.autoThinking, false)
   assert.equal(c.saveDir, DEFAULT_CHECKPOINT_DIR)
   assert.match(c.saveDir, /qwen-ai-chat[\\/]checkpoints$/)
 })
 
-test('autoThinking 默认开，可以显式关掉', () => {
-  assert.equal(resolveConfig({}).autoThinking, true)
+test('autoThinking 默认关，可以显式打开（单次调用还可用 thinking 覆盖）', () => {
+  assert.equal(resolveConfig({}).autoThinking, false)
+  assert.equal(resolveConfig({ autoThinking: true }).autoThinking, true)
   assert.equal(resolveConfig({ autoThinking: false }).autoThinking, false)
 })
 
@@ -855,7 +856,7 @@ test('tools/chat.mjs 在读完 stdin 最终配置之后才构造桥接，自定�
   const parseStdin = src.indexOf('if (opts.stdinJson)')
   const construct = src.indexOf('bridge = new QwenAiBridge({')
   assert.ok(parseStdin > 0 && construct > parseStdin)
-  for (const field of ['j.jobId', 'j.prompt', 'j.files', 'j.timeoutMs', 'j.cdpPort', 'j.profileDir', 'j.autoThinking', 'j.autoLaunch', 'j.appMode', 'j.homeUrl']) {
+  for (const field of ['j.jobId', 'j.prompt', 'j.files', 'j.timeoutMs', 'j.cdpPort', 'j.profileDir', 'j.autoThinking', 'j.session', 'j.autoLaunch', 'j.appMode', 'j.homeUrl']) {
     const assign = src.indexOf(field, parseStdin)
     assert.ok(assign > parseStdin && assign < construct, `${field} 必须在构造桥接前写入最终 opts`)
   }
