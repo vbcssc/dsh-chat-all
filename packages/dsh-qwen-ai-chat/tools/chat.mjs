@@ -14,7 +14,7 @@
  * 手动直接运行则一直等到最终完成（等待预算到了会先报进度，不会把半截当答案）。
  */
 
-import { QwenAiBridge, selectChatMode, DEFAULT_PORT, DEFAULT_HOME, DEFAULT_CHROME } from '../lib/bridge.mjs'
+import { QwenAiBridge, selectChatMode, DEFAULT_PORT, DEFAULT_HOME, DEFAULT_CHROME, DEFAULT_THINKING_BUDGET, MIN_THINKING_BUDGET, MAX_THINKING_BUDGET } from '../lib/bridge.mjs'
 import { AnswerCheckpoint, DEFAULT_CHECKPOINT_DIR } from '../lib/checkpoint.mjs'
 
 const HELP = `用法:
@@ -26,6 +26,7 @@ const HELP = `用法:
   --timeout <毫秒>       单次等待预算（默认 180000）；到期仍在生成会继续等，不会丢答案
   --new-visitor        新 prompt 改用全新隔离的访客上下文（不沿用原访客 cna/额度）
   --session <模式>       新 prompt：fresh（默认，刷新成新会话）或 continue（沿用当前健康会话）
+  --thinking-budget <整数> 每轮提交前设置的 thinking_budget（默认 16384，范围 1..32768）
   --cdp <端口>           CDP 调试端口（默认 ${DEFAULT_PORT}）
   --cdp-port <端口>      同 --cdp
   --exe <路径>           Chrome 主程序
@@ -45,6 +46,7 @@ const opts = {
   exe: DEFAULT_CHROME,
   site: DEFAULT_HOME,
   newVisitor: false,
+  thinkingBudget: DEFAULT_THINKING_BUDGET,
   autoLaunch: true,
   appMode: true,
   profileDir: '',
@@ -63,6 +65,7 @@ for (let i = 0; i < argv.length; i++) {
     case '--file': opts.files.push(argv[++i]); break
     case '--timeout': opts.timeoutMs = Number(argv[++i]) || opts.timeoutMs; break
     case '--new-visitor': opts.newVisitor = true; break
+    case '--thinking-budget': { const v = Number(argv[++i]); if (!Number.isInteger(v) || v < MIN_THINKING_BUDGET || v > MAX_THINKING_BUDGET) { console.error(`--thinking-budget 只接受 ${MIN_THINKING_BUDGET}..${MAX_THINKING_BUDGET} 的整数`); process.exit(2) } opts.thinkingBudget = v; break }
     case '--session': { const v = String(argv[++i] ?? ''); if (!['fresh', 'continue'].includes(v)) { console.error('--session 只接受 fresh 或 continue'); process.exit(2) } opts.session = v; break }
     case '--cdp': case '--cdp-port': opts.cdp = Number(argv[++i]) || DEFAULT_PORT; break
     case '--exe': opts.exe = argv[++i]; break
@@ -133,6 +136,7 @@ try {
     if (typeof j.profileDir === 'string' && j.profileDir.trim()) opts.profileDir = j.profileDir.trim()
     if (typeof j.saveDir === 'string' && j.saveDir.trim()) opts.saveDir = j.saveDir.trim()
     if (j.newVisitor !== undefined) { if (typeof j.newVisitor !== 'boolean') throw new Error('newVisitor 必须是布尔值'); opts.newVisitor = j.newVisitor }
+    if (j.thinkingBudget !== undefined) { const v = Number(j.thinkingBudget); if (!Number.isInteger(v) || v < MIN_THINKING_BUDGET || v > MAX_THINKING_BUDGET) throw new Error(`thinkingBudget 只接受 ${MIN_THINKING_BUDGET}..${MAX_THINKING_BUDGET} 的整数`); opts.thinkingBudget = v }
     if (j.session !== undefined) { if (!['fresh', 'continue'].includes(j.session)) throw new Error('session 只能是 fresh 或 continue'); opts.session = j.session }
     if (j.autoLaunch !== undefined) opts.autoLaunch = Boolean(j.autoLaunch)
     if (j.appMode !== undefined) opts.appMode = Boolean(j.appMode)
@@ -145,6 +149,7 @@ try {
     homeUrl: opts.site,
     timeoutMs: opts.timeoutMs,
     newVisitor: opts.newVisitor === true,
+    thinkingBudget: opts.thinkingBudget,
     autoLaunch: opts.autoLaunch,
     appMode: opts.appMode,
     ...(opts.profileDir ? { profileDir: opts.profileDir } : {}),
@@ -221,6 +226,7 @@ try {
     message_chars: r.messageChars,
     thinking: r.thinking,
     thinking_requested: r.thinkingRequested,
+    ...(Number.isFinite(Number(r.thinkingBudget)) ? { thinking_budget: Number(r.thinkingBudget) } : {}),
     ...(r.heartbeat ? { heartbeat: r.heartbeat } : {}),
     ...(r.quota ? { quota: r.quota } : {}),
     usage: r.usage,

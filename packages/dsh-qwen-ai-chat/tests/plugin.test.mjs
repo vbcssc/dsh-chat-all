@@ -444,6 +444,7 @@ test('ask 带 onGenerating：预算到期只回调仍在生成，同一轮继续
     return { count: 1, text: '正在输出的半截正文，以及后面的完整 END' }
   }
   b.clearComposer = async () => {}
+  b.setThinkingBudget = async (v) => ({ value: v, title: `0.8 · 0.7 · ${v}` })
   b.setThinking = async () => 'already-on'
   b.type = async () => {}
   b.resetUsage = async () => {}
@@ -480,6 +481,7 @@ test('ask 不带 onGenerating：到期直接返回 generating，不带半截 ans
   b.isStreamActive = () => false
   b.readAnswer = async () => (state === 'idle' ? { count: 0, text: '' } : { count: 1, text: '半截正文' })
   b.clearComposer = async () => {}
+  b.setThinkingBudget = async (v) => ({ value: v, title: `0.8 · 0.7 · ${v}` })
   b.setThinking = async () => 'already-on'
   b.type = async () => {}
   b.resetUsage = async () => {}
@@ -1247,6 +1249,7 @@ test('ask 带快照：预算到期回调含实时落盘信息，同一进程继�
     return { count: 1, text: final }
   }
   b.clearComposer = async () => {}
+  b.setThinkingBudget = async (v) => ({ value: v, title: `0.8 · 0.7 · ${v}` })
   b.setThinking = async () => 'already-on'
   b.type = async () => {}
   b.resetUsage = async () => {}

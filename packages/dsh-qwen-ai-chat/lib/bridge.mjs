@@ -19,6 +19,9 @@ import { spawn } from 'node:child_process'
 export const DEFAULT_PORT = 9336
 export const DEFAULT_HOME = 'https://platform.qianwenai.com/try-ai/chat?models=qwen4-max&entry=chat&scene=chat'
 export const DEFAULT_CHROME = 'C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe'
+export const DEFAULT_THINKING_BUDGET = 16384
+export const MIN_THINKING_BUDGET = 1
+export const MAX_THINKING_BUDGET = 32768
 
 const COMPOSER_SEL = '.composer-editable, [contenteditable="true"]'
 const SEND_SEL = 'button[aria-label="发送消息"]'
@@ -314,6 +317,8 @@ export class QwenAiBridge {
     this.appMode = options.appMode !== false
     /** true 时在现有 Chrome 进程里新建一次性隔离访客上下文，不动原持久配置。 */
     this.newVisitor = options.newVisitor === true
+    const budget = Number(options.thinkingBudget)
+    this.thinkingBudget = Number.isInteger(budget) && budget >= MIN_THINKING_BUDGET && budget <= MAX_THINKING_BUDGET ? budget : DEFAULT_THINKING_BUDGET
     this.visitorContext = null
     this._browserSession = null
     this._browserContextId = null
@@ -851,6 +856,67 @@ export class QwenAiBridge {
   }
 
   /**
+   * 把参数设置里的 thinking_budget 数值输入设为指定整数并回读确认；不修改 system/top_p/temperature/stop。
+   * 页面每次导航会重置为 4000，所以每轮提交前都要设置。
+   */
+  async setThinkingBudget(budget = this.thinkingBudget) {
+    const target = Number(budget)
+    if (!Number.isInteger(target) || target < MIN_THINKING_BUDGET || target > MAX_THINKING_BUDGET) {
+      throw bridgeError('THINKING_BUDGET_NOT_SET', `thinking_budget 必须是 ${MIN_THINKING_BUDGET}..${MAX_THINKING_BUDGET} 的整数，收到 ${budget}；本次没有输入或提交问题。`)
+    }
+    const findDialog = `(() => {
+      const vis = (el) => { const r = el.getBoundingClientRect(); return r.width > 0 && r.height > 0 && getComputedStyle(el).visibility !== 'hidden' && getComputedStyle(el).display !== 'none' }
+      const dlg = [...document.querySelectorAll('[role="dialog"]')].find((d) => vis(d) && (d.innerText || '').includes('thinking_budget'))
+      return dlg || null
+    })()`
+    const read = async () => JSON.parse(await this.session.evaluate(`(() => {
+      const dlg = ${findDialog};
+      const btn = document.querySelector('button[aria-label="参数设置"]');
+      if (!dlg) return JSON.stringify({ open: false, title: btn?.title || null });
+      const inputs = [...dlg.querySelectorAll('input[type=number]')];
+      const el = inputs.find((x) => { let p = x.parentElement; for (let i = 0; i < 5 && p; i++, p = p.parentElement) { if ((p.innerText || '').trim().startsWith('thinking_budget')) return true } return false });
+      return JSON.stringify({ open: true, title: btn?.title || null, value: el ? el.value : null, values: inputs.map((x) => x.value) });
+    })()`))
+    try {
+      let state = await read()
+      if (!state.open) {
+        const clicked = await this.session.evaluate(`(() => { const b = document.querySelector('button[aria-label="参数设置"]'); if (!b) return false; b.click(); return true })()`)
+        if (!clicked) throw new Error('找不到可见的参数设置按钮')
+        for (let i = 0; i < 20; i++) { await sleep(100); state = await read(); if (state.open) break }
+      }
+      if (!state.open) throw new Error('参数设置面板没有打开')
+      if (state.value === null) throw new Error('面板里找不到 thinking_budget 数值输入')
+      const setResult = await this.session.evaluate(`(() => {
+        const dlg = ${findDialog}; if (!dlg) return 'no-dialog';
+        const inputs = [...dlg.querySelectorAll('input[type=number]')];
+        const el = inputs.find((x) => { let p = x.parentElement; for (let i = 0; i < 5 && p; i++, p = p.parentElement) { if ((p.innerText || '').trim().startsWith('thinking_budget')) return true } return false });
+        if (!el) return 'no-input';
+        el.focus();
+        const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set;
+        setter.call(el, '${target}');
+        el.dispatchEvent(new Event('input', { bubbles: true }));
+        el.dispatchEvent(new Event('change', { bubbles: true }));
+        el.blur();
+        return 'set';
+      })()`)
+      if (setResult !== 'set') throw new Error('写入 thinking_budget 失败：' + setResult)
+      let after = null
+      for (let i = 0; i < 20; i++) { await sleep(100); after = await read(); if (after.value === String(target) && String(after.title || '').split('·').at(-1).trim() === String(target)) break }
+      const titleValue = String(after?.title || '').split('·').at(-1).trim()
+      if (after?.value !== String(target) || titleValue !== String(target)) throw new Error(`回读 thinking_budget 不一致：输入 ${after?.value ?? '未知'}，按钮标题 ${after?.title ?? '未知'}，期望 ${target}`)
+      return { value: target, title: after.title }
+    } catch (e) {
+      if (e?.code === 'THINKING_BUDGET_NOT_SET') throw e
+      throw bridgeError('THINKING_BUDGET_NOT_SET', `未能把 thinking_budget 设为 ${target}（${e?.message || e}）；本次没有输入或提交问题。`, { thinkingBudget: target })
+    } finally {
+      try {
+        const stillOpen = await read()
+        if (stillOpen.open) { await this.session.evaluate(`document.querySelector('button[aria-label="参数设置"]')?.click()`); await sleep(150) }
+      } catch { /* 页面已不可达时保留原始错误 */ }
+    }
+  }
+
+  /**
    * 点发送。
    *
    * 这个按钮是 Ant Design 的，只认 DOM `el.click()`——CDP 的
@@ -1165,6 +1231,13 @@ export class QwenAiBridge {
     const before = await this.readAnswer()
     await this.clearComposer()
 
+    // 导航会把参数设置重置为页面默认值（thinking_budget=4000），每轮提交前先写入并回读确认。
+    let budgetStatus
+    try { budgetStatus = await this.setThinkingBudget(this.thinkingBudget) } catch (e) {
+      if (e?.code === 'THINKING_BUDGET_NOT_SET') throw e
+      throw bridgeError('THINKING_BUDGET_NOT_SET', `未能把 thinking_budget 设为 ${this.thinkingBudget}（${e?.message || e}）；本次没有输入或提交问题。`, { thinkingBudget: this.thinkingBudget })
+    }
+
     // newChat() 会重新导航整页，开关状态跟着页面一起重置；每轮都强制摆到开启并复读。
     // 只有确认已开启才允许输入/提交：unverified、no-button、error 等一律失败关闭，不能悄悄降级成普通回答。
     let thinkingStatus = 'error'
@@ -1203,6 +1276,7 @@ export class QwenAiBridge {
           messageChars: message.length,
           thinking: thinkingStatus,
           thinkingRequested: wantThinking,
+      thinkingBudget: budgetStatus.value,
           heartbeat: waited.heartbeat || this.readHeartbeat({ visibleChars: partialChars }),
           ...(quotaDuring ? { quota: quotaDuring } : {}),
           ...(checkpoint ? { checkpoint: checkpoint.info() } : {}),
@@ -1222,6 +1296,7 @@ export class QwenAiBridge {
       messageChars: message.length,
       thinking: thinkingStatus,
       thinkingRequested: wantThinking,
+      thinkingBudget: budgetStatus.value,
       ...(usage ? { usage } : {}),
       ...(quotaFinal ? { quota: quotaFinal } : {}),
     }

@@ -200,6 +200,7 @@ test('ask 强制深度思考：旧配置 autoThinking:false 或调用方传 thin
     const seen = []
     b.newChat = async () => true
     b.clearComposer = async () => { seen.push('clear') }
+    b.setThinkingBudget = async (v) => { seen.push(['budget', v]); return { value: v, title: `0.8 · 0.7 · ${v}` } }
     b.setThinking = async (on) => { seen.push(['thinking', on]); return 'clicked-on' }
     b.type = async () => { seen.push('type') }
     b.resetUsage = async () => {}
@@ -210,10 +211,13 @@ test('ask 强制深度思考：旧配置 autoThinking:false 或调用方传 thin
     b.isGenerating = async () => false
     b.readAnswer = async () => ({ count: 0, text: '' })
     const r = await b.ask({ prompt: 'test', ...(passed === undefined ? {} : { thinking: passed }) })
-    assert.deepEqual(seen.filter((x) => Array.isArray(x)), [['thinking', true]], '无论旧配置或调用方传什么，都只能请求开启')
-    assert.ok(seen.indexOf('type') > seen.findIndex((x) => Array.isArray(x) && x[1] === true), '先确认开启再输入')
+    assert.deepEqual(seen.filter((x) => Array.isArray(x) && x[0] === 'thinking'), [['thinking', true]], '无论旧配置或调用方传什么，都只能请求开启')
+    assert.deepEqual(seen.filter((x) => Array.isArray(x) && x[0] === 'budget'), [['budget', 16384]], '每轮先写入默认 thinking_budget=16384')
+    assert.ok(seen.indexOf('type') > seen.findIndex((x) => Array.isArray(x) && x[0] === 'budget'), '先设置预算再输入')
+    assert.ok(seen.indexOf('type') > seen.findIndex((x) => Array.isArray(x) && x[0] === 'thinking' && x[1] === true), '先确认开启再输入')
     assert.equal(r.thinkingRequested, true)
     assert.equal(r.thinking, 'clicked-on')
+    assert.equal(r.thinkingBudget, 16384)
     assert.equal(r.quota.remaining, 17)
     assert.equal(r.status, 'completed')
   }
@@ -227,6 +231,7 @@ test('ask 深度思考无法确认开启时失败关闭：unverified/no-button/e
     b.newChat = async () => true
     b.readAnswer = async () => ({ count: 0, text: '' })
     b.clearComposer = async () => {}
+    b.setThinkingBudget = async (v) => ({ value: v, title: `0.8 · 0.7 · ${v}` })
     b.setThinking = async () => { if (status === '__throw__') throw new Error('probe failed'); return status }
     b.type = async () => { typed++ }
     b.resetUsage = async () => { reset++ }
@@ -243,12 +248,35 @@ test('ask 深度思考无法确认开启时失败关闭：unverified/no-button/e
   }
 })
 
+test('thinkingBudget 配置：默认 16384，支持合法整数覆盖，非法值回退默认；非法预算或写入失败时不输入不提交', async () => {
+  assert.equal(new QwenAiBridge().thinkingBudget, 16384)
+  assert.equal(new QwenAiBridge({ thinkingBudget: 20000 }).thinkingBudget, 20000)
+  for (const bad of [0, -1, 32769, 1.5, 'abc', null]) assert.equal(new QwenAiBridge({ thinkingBudget: bad }).thinkingBudget, 16384)
+  const b = new QwenAiBridge({ port: 65533 })
+  await assert.rejects(() => b.setThinkingBudget(50000), (e) => e.code === 'THINKING_BUDGET_NOT_SET' && /1\.\.32768/.test(e.message))
+
+  let typed = 0, submitted = 0
+  const c = new QwenAiBridge({ port: 65533 })
+  c.isGenerating = async () => false
+  c.newChat = async () => true
+  c.readAnswer = async () => ({ count: 0, text: '' })
+  c.clearComposer = async () => {}
+  c.setThinking = async () => { throw new Error('预算失败后不该继续操作思考开关') }
+  c.type = async () => { typed++ }
+  c.submit = async () => { submitted++ }
+  c.setThinkingBudget = async () => { throw bridgeError('THINKING_BUDGET_NOT_SET', '未能把 thinking_budget 设为 16384（回读仍为 4000）', { thinkingBudget: 16384 }) }
+  await assert.rejects(() => c.ask({ prompt: '预算写不进去就别发' }), (e) => e.code === 'THINKING_BUDGET_NOT_SET' && e.thinkingBudget === 16384)
+  assert.equal(typed, 0)
+  assert.equal(submitted, 0)
+})
+
 // ---------- 显式会话与就绪门禁 ----------
 
 function stubSendable(b) {
-  const seen = { clear: 0, type: 0, submit: 0, think: [] }
+  const seen = { clear: 0, type: 0, submit: 0, think: [], budgets: [] }
   b.newChat = async () => { throw new Error('不该导航') }
   b.clearComposer = async () => { seen.clear++ }
+  b.setThinkingBudget = async (v) => { seen.budgets.push(v); return { value: v, title: `0.8 · 0.7 · ${v}` } }
   b.setThinking = async (on) => { seen.think.push(on); return on ? 'clicked-on' : 'clicked-off' }
   b.type = async () => { seen.type++ }
   b.resetUsage = async () => {}
@@ -278,8 +306,10 @@ test('ask session=continue（newChat=false）：健康且有上一轮回答时�
   assert.equal(seen.type, 1)
   assert.equal(seen.submit, 1)
   assert.deepEqual(seen.think, [true], '即使旧调用方传 thinking:false，continue 也必须开启深度思考')
+  assert.deepEqual(seen.budgets, [16384], 'continue 也每轮确认并设置预算')
   assert.equal(r.thinking, 'clicked-on')
   assert.equal(r.thinkingRequested, true)
+  assert.equal(r.thinkingBudget, 16384)
   assert.equal(r.quota.remaining, 4)
 })
 
@@ -292,7 +322,7 @@ test('ask session=continue：空会话会拒绝且不刷新，不偷偷假装有
   b.readAnswer = async () => ({ count: 0, text: '' })
   await assert.rejects(() => b.ask({ prompt: '继续刚才的', newChat: false }), (e) => e.code === 'NO_ACTIVE_CONVERSATION' && /session=fresh/.test(e.message))
   assert.equal(ready, 1)
-  assert.deepEqual(seen, { clear: 0, type: 0, submit: 0, think: [] })
+  assert.deepEqual(seen, { clear: 0, type: 0, submit: 0, think: [], budgets: [] })
 })
 
 test('ask session=continue：上轮页面仍是错误气泡/生成在途时拒绝，提示用 fresh 带已保存片段；不点击发送', async () => {
@@ -303,7 +333,7 @@ test('ask session=continue：上轮页面仍是错误气泡/生成在途时拒�
   let errAnswer = { count: 1, text: '', error: { code: 'SSE_TRANSPORT', requestId: 'rid-fail', message: '网络连接中断' } }
   b.readAnswer = async () => errAnswer
   await assert.rejects(() => b.ask({ prompt: '接着写', newChat: false }), (e) => e.code === 'PAGE_ERROR_STATE' && e.pageError?.code === 'SSE_TRANSPORT' && /session=fresh/.test(e.message))
-  assert.deepEqual(seen, { clear: 0, type: 0, submit: 0, think: [] })
+  assert.deepEqual(seen, { clear: 0, type: 0, submit: 0, think: [], budgets: [] })
 
   const c = new QwenAiBridge({ port: 65533 })
   const seenC = stubSendable(c)
@@ -311,7 +341,7 @@ test('ask session=continue：上轮页面仍是错误气泡/生成在途时拒�
   c.isStreamActive = () => true
   c.readAnswer = async () => ({ count: 0, text: '' })
   await assert.rejects(() => c.ask({ prompt: '再补一段', newChat: false }), (e) => e instanceof Error)
-  assert.deepEqual(seenC, { clear: 0, type: 0, submit: 0, think: [] })
+  assert.deepEqual(seenC, { clear: 0, type: 0, submit: 0, think: [], budgets: [] })
 })
 
 test('assertReadyForInput：健康可编辑返回状态；额度耗尽专属错误、只读、初始化未完、生成中分别可判定', async () => {

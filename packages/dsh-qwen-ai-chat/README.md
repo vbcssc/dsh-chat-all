@@ -59,6 +59,8 @@ chrome.exe --incognito \
 
 `thinking` 已从输入参数中移除，也没有 `autoThinking` 配置开关：每次新提问都强制开启「深度思考」，不交给模型按任务判断。输出里的 `thinking_requested` 恒为 `true`，`thinking` 是实际复核状态；`already-on` / `clicked-on` 才表示确认开启，`unverified-on` / `no-button` / `error` 会以 `THINKING_NOT_ENABLED` 失败关闭，不输入、不提交、不降级成普通回答。
 
+每轮提交前还会把参数设置里的 `thinking_budget` 设为配置 `thinkingBudget`（默认 `16384`，整数范围 `1..32768`）并回读确认；它不是模型参数，硬传 `thinking_budget` 会被拒绝。页面每次导航会把预算重置回 `4000`，所以 `fresh`、`continue` 和恢复任务每轮都要重新设置；写入或回读失败返回 `THINKING_BUDGET_NOT_SET`，本次不输入、不提交。成功结果带 `thinking_budget` 实际回读值。其他参数不修改，保持页面默认：`system` 空、`top_p` 0.8、`temperature` 0.7、`stop` 空。
+
 返回里与落盘有关的字段：`saved_path` 是任务 Markdown 快照的绝对路径；`saved_chars` 是最近一次上报时已写入该文件的字符数；`save_error` 仅在写盘失败时出现；平台页面错误还会带 `error_code`、`request_id`。`generating` 时快照仍在增长，不是完整 `answer`；`failed` 时是错误前最后保存的正文；只有 `completed` 的 `answer` 才是最终全文。
 
 ### `qwen_ai_status`
@@ -78,11 +80,12 @@ chrome.exe --incognito \
 | `timeoutMs` | `180000` | 单次等待预算；长任务可按需传 300000，但超时不再代表截断 |
 | `autoLaunch` | `true` | 端口不通时自动以 `--incognito` 拉起 Chrome；参数与 `Qwen4-Max.lnk` 一致 |
 | `appMode` | `true` | 用 `--app=` 起独立窗口 |
+| `thinkingBudget` | `16384` | 每轮提交前写入页面参数设置 `thinking_budget` 并回读确认；整数 `1..32768`，非法值回退默认。模型参数 `thinking_budget` 不暴露，其他采样参数不修改 |
 | `saveDir` | `~/.dsh/qwen-ai-chat/checkpoints` | 逐任务的正文快照目录；相对路径按工作目录解析，空串回到默认值。每个 DSH 任务用 `job-qwen-<uuid>` 命名，直接运行 CLI 时用 `manual-…` 或传入的 `jobId` |
 
 深度思考已强制开启，不再有可关闭它的配置项；旧配置里残留的 `autoThinking` 键会被忽略（随包 `cordis.patch.yml` 保留 `autoThinking: true` 仅作兼容，注释已说明）。
 
-插件子进程 `tools/chat.mjs` 会先读完 stdin 的覆盖项（`cdpPort`、`profileDir`、`chromeExe`、`homeUrl`、`saveDir`、`session`、`newVisitor` 和启动开关），再按最终配置构造桥接和快照；所以手动验收也可以用独立端口和临时 profile、临时保存目录，不必占用共享的 9336 对话。`tools/chat.mjs` 也支持 `--save-dir <目录>` 指定快照目录；手动提问时 `--session fresh|continue`（默认 `fresh`）和 `--new-visitor`（默认关闭）分别对应上述逐轮选项；`--new-visitor` 与 `--session continue` 互斥。`--thinking` 与 stdin 的 `autoThinking` 已移除/忽略，CLI 不再能关闭深度思考。
+插件子进程 `tools/chat.mjs` 会先读完 stdin 的覆盖项（`cdpPort`、`profileDir`、`chromeExe`、`homeUrl`、`saveDir`、`session`、`newVisitor`、`thinkingBudget` 和启动开关），再按最终配置构造桥接和快照；所以手动验收也可以用独立端口和临时 profile、临时保存目录，不必占用共享的 9336 对话。`tools/chat.mjs` 也支持 `--save-dir <目录>` 指定快照目录；手动提问时 `--session fresh|continue`（默认 `fresh`）、`--new-visitor`（默认关闭）和 `--thinking-budget <整数>`（默认 `16384`，范围 `1..32768`）分别对应上述逐轮/预算选项；`--new-visitor` 与 `--session continue` 互斥。`--thinking` 与 stdin 的 `autoThinking` 已移除/忽略，CLI 不再能关闭深度思考；stdin 的 `thinkingBudget` 非法时在连接 Chrome 之前拒绝。
 
 ## 每轮会话与强制深度思考
 
@@ -91,7 +94,7 @@ chrome.exe --incognito \
 - **`session:"fresh"`（默认）**：每轮新 `prompt` 都先导航到体验页首页，等待输入框真正可见、可编辑、页面初始化完成，再强制开启深度思考并提交。默认不复用任何旧上下文；需要模型接着上一轮聊，要显式选择下面的 `continue`。
 - **`session:"continue"`**：不导航、不刷新，直接在当前页面的已完成会话里追加这次新提问。提交前会实时要求输入框可见可编辑、页面不忙、没有仍在途的回答流，并且上一轮读取到非空正常回答而非错误气泡；任一条件不满足就返回明确的代码化错误，**不偷偷刷新、不提交、不自动退回 fresh**。所以刚启动浏览器、刚刷新、刚失败、上一轮没产生可见回答或仍在生成时，`continue` 会失败；需要提供上下文时改用 `fresh` 并把原要求与已有原文/快照一并放入 `prompt`。`continue` 也不负责复活 `failed` 的任务、不读取磁盘快照来凭空补上下文，跨进程或浏览器重启后当前页没有会话就没有可续内容。
 - **强制深度思考**：`qwen_ai_chat` 的输入 schema 没有 `thinking`，`resolveConfig` 不再返回 `autoThinking`，旧配置或直接调用方硬传 `thinking:false` 都会被拒绝/忽略；`tools/chat.mjs` 没有 `--thinking`，stdin 的 `autoThinking` 也不再读取。桥接层 `ask()` 无条件请求开启：每轮先找可见的「深度思考」按钮，已是开启则 `already-on`，点击后复读确认开启则 `clicked-on`；只有这两种状态才继续输入并提交。`unverified-on`、`no-button`、`error` 等一律抛 `THINKING_NOT_ENABLED`，不输入、不提交、不降级成普通回答。结果里 `thinking_requested` 恒为 `true`，`thinking` 报告实际复核状态。这个强制开关不改变访客身份或重置体验次数；要换新访客身份仍需显式 `new_visitor:true`。
-- **CLI**：手动运行时用 `--session fresh|continue`、`--new-visitor`，默认开新会话、沿用当前访客；stdin JSON 对应 `session`（`fresh` 或 `continue`）与 `newVisitor`（布尔）。非法值会在连接 Chrome 之前作为用法/参数错误拒绝；旧 `--thinking` 会作为未知参数退出，不能用来关闭思考。
+- **CLI**：手动运行时用 `--session fresh|continue`、`--new-visitor`、`--thinking-budget <整数>`，默认开新会话、沿用当前访客、预算 16384；stdin JSON 对应 `session`（`fresh` 或 `continue`）、`newVisitor`（布尔）与 `thinkingBudget`（1..32768 整数）。非法值会在连接 Chrome 之前作为用法/参数错误拒绝；旧 `--thinking` 会作为未知参数退出，不能用来关闭思考。
 强制深度思考会让首段可见正文等得更久，但不代表插件卡死或输出被截断：下面心跳中的「等待首段正文」正是用于区分这种状态与失败。原收集进程仍用同一条 CDP 连接，预算到期返回 `generating` 后继续收集，最终 `completed` 才给出稳定全文。
 
 ## 只读心跳与访客额度
@@ -145,6 +148,7 @@ chrome.exe --incognito \
 | `error_code` | 含义与边界 |
 |---|---|
 | `VISITOR_QUOTA_EXHAUSTED` | 当前访客上下文在提交前或提交时额度/只读预检已确定次数用完。本次没有提交问题、没有消耗该上下文的新次数；错误与渲染会说明不要在这个旧上下文反复重试，并指向 `new_visitor:true` 新开隔离访客上下文重提原问题（新访客从 0 计次，原访客不会被重置），也可由用户自行登录 |
+| `THINKING_BUDGET_NOT_SET` | 每轮提交前无法把 `thinking_budget` 写成配置值（默认 16384）或回读不一致、面板/控件不可用。本次未输入、未提交；不会退回页面默认 4000 硬发 |
 | `THINKING_NOT_ENABLED` | 每轮强制开启深度思考时，页面按钮不可用、点击后复读仍未开启或探测异常（`thinking` 为 `unverified-on` / `no-button` / `error` 等）。本次没有输入、没有提交，不会降级成普通回答；检查页面就绪后重试，不要绕过或声称已开启 |
 | `COMPOSER_READONLY` | 输入框不可编辑（`contenteditable=false` 或 `aria-readonly=true`），常见于访客额度耗尽尚未恢复或页面仍在初始化；不会点击发送。先看页面提示和 `quota`，恢复后由调用方决定重试 |
 | `PAGE_NOT_READY` | 输入框、模型配置/思考或发送按钮、页面初始化尚未就绪；可稍后改用 `fresh`，本次没有提交 |
@@ -321,7 +325,7 @@ className 里有没有 `bg-neutral-100`。代价是页面换肤或改 Tailwind �
 npm test
 ```
 
-114 项自动测试，全部离线（不连 CDP、不向平台提交问题）：三组分别覆盖原插件契约与回归、桥接/页面优化、以及工具宿主层。原套件保留配置合并、工具注册、输入/输出 schema、文件块拼装、路径校验、端口状态、SSE 在途跟踪、停止按钮探针、正文稳定判定与等待到期返回 `generating`、原收集子进程后台续收、`job_id` 续取与结果缓存、usage 保留、误发「继续」/新 prompt 的覆盖保护、并发启动保护、显式取消、子进程崩溃/中止/UTF-8 跨块、SSE_TRANSPORT 页面错误解析，以及快照单调写入/原子替换/失败恢复/取消清理、真实子进程事件与最终失败路径、CLI 读 stdin 时序和新任务分流。新增覆盖：强制深度思考（旧 `autoThinking:false` 与调用方 `thinking:false` 被忽略、只有 already-on/clicked-on 才提交、unverified/no-button/error 以 `THINKING_NOT_ENABLED` 失败关闭、工具 schema/CLI 不再暴露开关）、默认 `fresh` 与显式 `continue` 的健康会话/空会话/错误气泡/忙拒绝、`newChat` 就绪判据和只读/耗尽预检、提交前再次校验空框/禁用按钮/只读/忙且不点发送、额度响应解析与页面提示校正、心跳字节/阶段/失败与主动取消区别、`CDP_STREAM_FAILED` 宽限后及时失败和页面错误优先、深度思考按钮精确复读状态、结果白名单映射与渲染、`runScript` 对已交出 stage 的后续心跳/额度和最终结果更新，以及 `qwen_ai_status` 的页面健康/额度输出；还覆盖 `new_visitor` 默认关闭与工具层按次透传、只能配 `session:fresh` 且不能和续取/取消混用、提交前额度耗尽错误指向新访客上下文，以及隔离桥接关闭时释放临时浏览器上下文并关闭页面/浏览器两条连接。还覆盖自动拉起 Chrome 与 `Qwen4-Max.lnk` 一致的 `--incognito` 参数契约（含 `--app` 与普通 URL 模式）。以上自动测试全部离线，不连 CDP、不向平台发送真实提问；实机提交验收是另外单独执行的手工验收，见下。
+115 项自动测试，全部离线（不连 CDP、不向平台提交问题）：三组分别覆盖原插件契约与回归、桥接/页面优化、以及工具宿主层。原套件保留配置合并、工具注册、输入/输出 schema、文件块拼装、路径校验、端口状态、SSE 在途跟踪、停止按钮探针、正文稳定判定与等待到期返回 `generating`、原收集子进程后台续收、`job_id` 续取与结果缓存、usage 保留、误发「继续」/新 prompt 的覆盖保护、并发启动保护、显式取消、子进程崩溃/中止/UTF-8 跨块、SSE_TRANSPORT 页面错误解析，以及快照单调写入/原子替换/失败恢复/取消清理、真实子进程事件与最终失败路径、CLI 读 stdin 时序和新任务分流。新增覆盖：强制深度思考（旧 `autoThinking:false` 与调用方 `thinking:false` 被忽略、只有 already-on/clicked-on 才提交、unverified/no-button/error 以 `THINKING_NOT_ENABLED` 失败关闭、工具 schema/CLI 不再暴露开关）、默认 `fresh` 与显式 `continue` 的健康会话/空会话/错误气泡/忙拒绝、`newChat` 就绪判据和只读/耗尽预检、提交前再次校验空框/禁用按钮/只读/忙且不点发送、额度响应解析与页面提示校正、心跳字节/阶段/失败与主动取消区别、`CDP_STREAM_FAILED` 宽限后及时失败和页面错误优先、深度思考按钮精确复读状态、`thinkingBudget` 默认 16384/合法覆盖/非法回退、非法或写入失败不提交、工具层拒绝模型传 `thinking_budget`、CLI/stdin 范围校验、结果 `thinking_budget` 映射与渲染、结果白名单映射与渲染、`runScript` 对已交出 stage 的后续心跳/额度和最终结果更新，以及 `qwen_ai_status` 的页面健康/额度输出；还覆盖 `new_visitor` 默认关闭与工具层按次透传、只能配 `session:fresh` 且不能和续取/取消混用、提交前额度耗尽错误指向新访客上下文，以及隔离桥接关闭时释放临时浏览器上下文并关闭页面/浏览器两条连接。还覆盖自动拉起 Chrome 与 `Qwen4-Max.lnk` 一致的 `--incognito` 参数契约（含 `--app` 与普通 URL 模式）。以上自动测试全部离线，不连 CDP、不向平台发送真实提问；实机提交验收是另外单独执行的手工验收，见下。
 
 ### 实机提交验收（2026-12-25）
 

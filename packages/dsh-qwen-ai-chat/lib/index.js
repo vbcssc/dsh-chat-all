@@ -37,6 +37,7 @@ const DEFAULTS = {
   timeoutMs: 180000,
   autoLaunch: true,
   appMode: true,
+  thinkingBudget: 16384,
   saveDir: DEFAULT_CHECKPOINT_DIR,
 }
 
@@ -54,6 +55,7 @@ export function resolveConfig(raw) {
     timeoutMs: num(c.timeoutMs, DEFAULTS.timeoutMs),
     autoLaunch: c.autoLaunch === undefined ? DEFAULTS.autoLaunch : Boolean(c.autoLaunch),
     appMode: c.appMode === undefined ? DEFAULTS.appMode : Boolean(c.appMode),
+    thinkingBudget: Number.isInteger(Number(c.thinkingBudget)) && Number(c.thinkingBudget) >= 1 && Number(c.thinkingBudget) <= 32768 ? Number(c.thinkingBudget) : DEFAULTS.thinkingBudget,
     saveDir: typeof c.saveDir === 'string' && c.saveDir.trim() ? path.resolve(c.saveDir.trim()) : DEFAULTS.saveDir,
   }
 }
@@ -221,6 +223,7 @@ function buildChatDescription(config) {
     '会话：每次带 prompt 的新调用默认 session=fresh，会导航成干净会话，旧聊天不会自动保留；互不相关的第二意见用默认值。',
     '- 迭代修改刚才的回答时显式传 session=continue：不刷新，在当前健康且已有一轮完成回答的页面继续提交新指令（仍需把这次改动说完整）。若页面正在生成、停在错误气泡、刚刷新为空、只读或不可编辑，continue 明确失败，不会偷偷新建会话或假装记得；这时改用 fresh 并把原要求/必要片段带全。',
     '深度思考：每次新提问都强制开启页面的「深度思考」，不提供关闭开关，也不由模型按任务选择；thinking 已不是参数，不要传。提交前会点击并复读，只有确认 already-on 或 clicked-on 才会输入和发送；若无法确认则返回 error_code=THINKING_NOT_ENABLED，本次不输入、不提交、不降级成普通回答。结果里 thinking_requested 恒为 true，thinking 是实际复核状态（unverified-on、no-button、error 等都不代表已生效）。session 只能和 prompt 一起用，不能和 job_id 或 cancel_job_id 同传。',
+    '思考预算：每轮提交前还会把「参数设置」里的 thinking_budget 设为配置值（默认 16384，范围 1..32768）并回读确认；这是插件固定设置，不接受模型传参。其余 system、top_p、temperature、stop 不修改，保持页面默认（实测为 system 空、top_p 0.8、temperature 0.7、stop 空）。页面每次导航会把预算重置回 4000，所以每轮都会重设；若无法确认预算写入，返回 error_code=THINKING_BUDGET_NOT_SET，本次不输入、不提交。结果里的 thinking_budget 是实际写入回读值。',
     '访客额度与心跳：页面自己的 getXUmidNumber 响应只读映射为 quota={used,limit,remaining,exhausted,source}；结果里没带 quota 表示未知，不是无限额度。剩余 <=5 只会提醒次数已不多，可在确有价值时用掉剩余次数，但别试探；失败的尝试也可能计次。',
     '遇到额度耗尽时，模型下一步这样做（quota.exhausted=true、quota.remaining=0 或返回 error_code=VISITOR_QUOTA_EXHAUSTED）：',
     '1. 不要在这个已耗尽的访客上下文里继续重试。同一个 cna 的额度不会因换措辞、普通刷新、只切出口节点或地区，或改 session、timeout_ms、files 而重置；不要清原持久配置的 Cookie 或修改 profileDir。普通调用不会自动切换访客身份。',
@@ -322,6 +325,7 @@ function toCompletedOutput(r) {
     ...(Number.isFinite(Number(r.seconds)) ? { seconds: Number(r.seconds) } : {}),
     ...(r.thinking ? { thinking: String(r.thinking) } : {}),
     ...(typeof r.thinking_requested === 'boolean' ? { thinking_requested: r.thinking_requested } : {}),
+    ...(Number.isFinite(Number(r.thinking_budget)) ? { thinking_budget: Number(r.thinking_budget) } : {}),
     ...(usage ? { usage } : {}),
     ...(mapQuota(r.quota) ? { quota: mapQuota(r.quota) } : {}),
     ...mapSavedFields(r),
@@ -417,7 +421,7 @@ const CHAT_OUTPUT = {
       saved_path: { type: 'string', description: '任务 Markdown 快照的绝对路径。generating 时是后台边生成边写入的部分正文（文件仍可能继续增长，不是完整答案，也不是最终 result）；failed 时是错误前最后成功保存的部分正文，可用文件读取工具读回继续；completed 时是完整回答的备份。' },
       saved_chars: { type: 'number', description: '最近一次上报时 saved_path 对应文件已持久化的字符数。原收集进程在后台可能已继续写入更多，磁盘实际内容以文件为准；failed 的 saved_chars 是错误前最终成功落盘值。' },
       save_error: { type: 'string', description: '磁盘快照写入失败的原始错误；仅写入失败时出现，此时不能把旧的 saved_chars 当成最新进度。' },
-      error_code: { type: 'string', description: 'failed 时的原始错误码：页面错误如 SSE_TRANSPORT；插件自己的可判定原因如 VISITOR_QUOTA_EXHAUSTED、COMPOSER_READONLY、PAGE_NOT_READY、NO_ACTIVE_CONVERSATION、THINKING_NOT_ENABLED、CDP_STREAM_FAILED。' },
+      error_code: { type: 'string', description: 'failed 时的原始错误码：页面错误如 SSE_TRANSPORT；插件自己的可判定原因如 VISITOR_QUOTA_EXHAUSTED、COMPOSER_READONLY、PAGE_NOT_READY、NO_ACTIVE_CONVERSATION、THINKING_NOT_ENABLED、THINKING_BUDGET_NOT_SET、CDP_STREAM_FAILED。' },
       request_id: { type: 'string', description: 'failed 时平台错误附带的 RequestId，便于定位。' },
       answer: { type: 'string', description: '仅 status=completed 时为完整最终回答。generating 不会带半截 answer。' },
       files: { type: 'array', items: { type: 'string' } },
@@ -427,6 +431,7 @@ const CHAT_OUTPUT = {
       seconds: { type: 'number' },
       thinking: { type: 'string', description: '「深度思考」强制开启后的实际复核结果：already-on、clicked-on 表示已确认开启；unverified-on、no-button、error 表示未确认，工具会以 THINKING_NOT_ENABLED 拒绝提交，不能当作已开启。' },
       thinking_requested: { type: 'boolean', description: '恒为 true：每次提问都强制请求开启深度思考，不提供关闭参数或配置开关。' },
+      thinking_budget: { type: 'number', description: '每轮提交前写入并回读确认的页面参数 thinking_budget（整数，配置默认 16384，范围 1..32768）；不是模型可调参数。' },
       heartbeat: HEARTBEAT_SCHEMA,
       quota: QUOTA_SCHEMA,
       usage: {
@@ -507,6 +512,7 @@ const CHAT_OUTPUT = {
     if (value.truncated) bits.push('上游确认截断')
     if (value.usage && Number.isFinite(Number(value.usage.percent))) bits.push(`上下文已用 ${Number(value.usage.percent).toFixed(2)}%`)
     if (value.thinking) bits.push(`深度思考 强制开启 → ${value.thinking}`)
+    if (Number.isFinite(Number(value.thinking_budget))) bits.push(`thinking_budget ${value.thinking_budget}`)
     if (describeQuota(value.quota)) bits.push(describeQuota(value.quota))
     const savedLine = value.saved_path && value.saved_chars >= 0
       ? value.save_error
@@ -619,6 +625,7 @@ export function apply(ctx, rawConfig, hooks = {}) {
       ...(latest.saveError ? { save_error: latest.saveError } : {}),
       ...(heartbeat ? { heartbeat } : {}),
       ...(quota ? { quota } : {}),
+      ...(Number.isFinite(Number(latest.thinkingBudget)) ? { thinking_budget: Number(latest.thinkingBudget) } : {}),
     }
   }
 
@@ -785,6 +792,7 @@ export function apply(ctx, rawConfig, hooks = {}) {
       if (session !== 'fresh' && session !== 'continue') throw new Error('session 只能是 fresh 或 continue')
       if ((jobIdArg || cancelIdArg) && (args?.session !== undefined || args?.new_visitor !== undefined)) throw new Error('session/new_visitor 只用于带 prompt 的新提问，不能和 job_id 或 cancel_job_id 同时使用')
       const newVisitor = args?.new_visitor === true
+      if (args?.thinking_budget !== undefined) throw new Error('thinking_budget 不是模型参数：每轮自动使用配置默认值（当前 ' + config.thinkingBudget + '），不接受调用方选择或关闭')
       if (newVisitor && session === 'continue') throw new Error('new_visitor 创建的是全新空白访客上下文，不能与 session=continue 同用；请用 session=fresh 并带齐原问题和上下文')
 
       if (cancelIdArg) {
@@ -829,6 +837,7 @@ export function apply(ctx, rawConfig, hooks = {}) {
           saveDir: config.saveDir,
           session,
           newVisitor,
+          thinkingBudget: config.thinkingBudget,
           autoLaunch: config.autoLaunch,
           appMode: config.appMode,
         }, { signal: exec?.signal, timeoutMs })
