@@ -317,6 +317,8 @@ export class QwenAiBridge {
     this.appMode = options.appMode !== false
     /** true 时在现有 Chrome 进程里新建一次性隔离访客上下文，不动原持久配置。 */
     this.newVisitor = options.newVisitor === true
+    /** 指定要连接的 CDP page target；中断/取消已提交的隔离访客任务时避免点到别的标签页。 */
+    this.targetId = typeof options.targetId === 'string' && options.targetId.trim() ? options.targetId.trim() : ''
     const budget = Number(options.thinkingBudget)
     this.thinkingBudget = Number.isInteger(budget) && budget >= MIN_THINKING_BUDGET && budget <= MAX_THINKING_BUDGET ? budget : DEFAULT_THINKING_BUDGET
     this.visitorContext = null
@@ -384,9 +386,11 @@ export class QwenAiBridge {
     }
 
     const targets = await listTargets(this.port)
-    const page = targets.find((t) => t.type === 'page' && /qianwenai\.com/.test(t.url || ''))
-      || targets.find((t) => t.type === 'page')
-    if (!page) throw new Error('连上了 CDP，但没有任何页面可以操作')
+    const page = this.targetId
+      ? targets.find((t) => t.type === 'page' && t.id === this.targetId)
+      : targets.find((t) => t.type === 'page' && /qianwenai\.com/.test(t.url || '')) || targets.find((t) => t.type === 'page')
+    if (!page) throw new Error(this.targetId ? `连上了 CDP，但找不到任务绑定的页面 ${this.targetId}` : '连上了 CDP，但没有任何页面可以操作')
+    this.targetId = page.id
     const ws = await openWebSocket(page.webSocketDebuggerUrl)
     this.session = new CdpSession(ws, page)
     this.visitorContext = 'persistent'
@@ -426,6 +430,7 @@ export class QwenAiBridge {
       if (!page?.webSocketDebuggerUrl) throw new Error('隔离访客页面未出现在 CDP 页面列表中')
       const ws = await openWebSocket(page.webSocketDebuggerUrl)
       this.session = new CdpSession(ws, page)
+      this.targetId = page.id
       this.visitorContext = 'isolated'
       await this.session.send('Runtime.enable').catch(() => {})
       await this.session.send('Page.enable').catch(() => {})

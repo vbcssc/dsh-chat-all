@@ -163,7 +163,8 @@ try {
     const disk = savedFields(cp || checkpoint.info())
     const hb = heartbeat || bridge.readHeartbeat({ visibleChars: partialChars })
     const quota = bridge.readQuota()
-    const telemetry = { ...(hb ? { heartbeat: hb } : {}), ...(quota ? { quota } : {}) }
+    const targetId = bridge.targetId || bridge.session?.target?.id || ''
+    const telemetry = { ...(hb ? { heartbeat: hb } : {}), ...(quota ? { quota } : {}), ...(targetId ? { targetId } : {}) }
     if (opts.streaming) {
       stage({ type: 'generating', jobId: opts.jobId, partialChars, seconds, ...disk, ...telemetry })
       // 首次预算到期后本进程仍在原连接上收集；周期性把快照进度报给父进程，
@@ -176,7 +177,7 @@ try {
             if (!progressTimer) return
             const info = checkpoint.info()
             const liveQuota = bridge.readQuota()
-            stage({ type: 'generating', jobId: opts.jobId, partialChars: info.chars, seconds: (Date.now() - progressSince) / 1000, ...savedFields(info), heartbeat: bridge.readHeartbeat({ visibleChars: info.chars }), ...(liveQuota ? { quota: liveQuota } : {}) })
+            stage({ type: 'generating', jobId: opts.jobId, partialChars: info.chars, seconds: (Date.now() - progressSince) / 1000, ...savedFields(info), heartbeat: bridge.readHeartbeat({ visibleChars: info.chars }), ...(liveQuota ? { quota: liveQuota } : {}), ...(bridge.targetId ? { targetId: bridge.targetId } : {}) })
           }
           tick().catch(() => {})
         }, 1000)

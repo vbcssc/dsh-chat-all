@@ -8,6 +8,7 @@
  * 长回答：timeout_ms 只是单次等待预算。到期仍在生成时返回 status:generating
  * 和 job_id；原收集子进程保持 CDP/SSE 连接在后台继续等，模型用 job_id 回来取。
  * 未取走前不允许新 prompt 覆盖页面；显式 cancel_job_id 才会停止并删除该任务的磁盘快照。
+ * interrupt_job_id 是中止而非取消：点页面「停止生成」，保留已显示正文与快照，之后可显式发「继续」。
  * 生成中按可见正文持续原子落盘；平台网络错误/崩溃后，最后一份部分正文仍在 saved_path。
  *
  * @module dsh-qwen-ai-chat
@@ -18,7 +19,7 @@ import { fileURLToPath } from 'node:url'
 import { randomUUID } from 'node:crypto'
 import { StringDecoder } from 'node:string_decoder'
 import { resolveRuntime } from './resolve-node.mjs'
-import { DEFAULT_CHECKPOINT_DIR, discardCheckpoint, readSavedText } from './checkpoint.mjs'
+import { AnswerCheckpoint, DEFAULT_CHECKPOINT_DIR, discardCheckpoint, readSavedText } from './checkpoint.mjs'
 
 export const name = 'dsh-qwen-ai-chat'
 
@@ -157,6 +158,7 @@ export function runScript(runtime, payload, opts, scriptPath = CHAT_MJS) {
           child,
           done: finalPromise,
           jobId: String(ev.jobId || payload.jobId || ''),
+          targetId: typeof ev.targetId === 'string' ? ev.targetId : '',
           partialChars: Math.max(0, Number(ev.partialChars) || 0),
           seconds: Math.max(0, Number(ev.seconds) || 0),
           ...(typeof ev.saved_path === 'string' && ev.saved_path ? { savedPath: ev.saved_path, savedChars: Math.max(0, Number(ev.saved_chars) || 0) } : {}),
@@ -231,23 +233,31 @@ function buildChatDescription(config) {
     '',
     '会话：每次带 prompt 的新调用默认 session=fresh，会导航成干净会话，旧聊天不会自动保留；互不相关的第二意见用默认值。',
     '- 迭代修改刚才的回答时显式传 session=continue：不刷新，在当前健康且已有一轮完成回答的页面继续提交新指令（仍需把这次改动说完整）。若页面正在生成、停在错误气泡、刚刷新为空、只读或不可编辑，continue 明确失败，不会偷偷新建会话或假装记得；这时改用 fresh 并把原要求/必要片段带全。',
-    '深度思考：每次新提问都强制开启页面的「深度思考」，不提供关闭开关，也不由模型按任务选择；thinking 已不是参数，不要传。提交前会点击并复读，只有确认 already-on 或 clicked-on 才会输入和发送；若无法确认则返回 error_code=THINKING_NOT_ENABLED，本次不输入、不提交、不降级成普通回答。结果里 thinking_requested 恒为 true，thinking 是实际复核状态（unverified-on、no-button、error 等都不代表已生效）。session 只能和 prompt 一起用，不能和 job_id 或 cancel_job_id 同传。',
+    '深度思考：每次新提问都强制开启页面的「深度思考」，不提供关闭开关，也不由模型按任务选择；thinking 已不是参数，不要传。提交前会点击并复读，只有确认 already-on 或 clicked-on 才会输入和发送；若无法确认则返回 error_code=THINKING_NOT_ENABLED，本次不输入、不提交、不降级成普通回答。结果里 thinking_requested 恒为 true，thinking 是实际复核状态（unverified-on、no-button、error 等都不代表已生效）。session 只能和 prompt 一起用，不能和 job_id、cancel_job_id 或 interrupt_job_id 同传。',
     '思考预算：每轮提交前还会把「参数设置」里的 thinking_budget 设为配置值（默认 16384，范围 1..32768）并回读确认；这是插件固定设置，不接受模型传参。其余 system、top_p、temperature、stop 不修改，保持页面默认（实测为 system 空、top_p 0.8、temperature 0.7、stop 空）。页面每次导航会把预算重置回 4000，所以每轮都会重设；若无法确认预算写入，返回 error_code=THINKING_BUDGET_NOT_SET，本次不输入、不提交。结果里的 thinking_budget 是实际写入回读值。',
     '访客额度与心跳：页面自己的 getXUmidNumber 响应只读映射为 quota={used,limit,remaining,exhausted,source}；结果里没带 quota 表示未知，不是无限额度。剩余 <=5 只会提醒次数已不多，可在确有价值时用掉剩余次数，但别试探；失败的尝试也可能计次。',
     '遇到额度耗尽时，模型下一步这样做（quota.exhausted=true、quota.remaining=0 或返回 error_code=VISITOR_QUOTA_EXHAUSTED）：',
     '1. 不要在这个已耗尽的访客上下文里继续重试。同一个 cna 的额度不会因换措辞、普通刷新、只切出口节点或地区，或改 session、timeout_ms、files 而重置；不要清原持久配置的 Cookie 或修改 profileDir。普通调用不会自动切换访客身份。',
-    '2. 要继续完成原问题，下一步显式传 new_visitor:true 新开一个隔离访客上下文，再重新提交原问题。它就是实测有效的无痕方式：在同一个 Chrome 进程里只隔离浏览器存储，就会生成新的 cna 和辅助标识，页面自己发出的 getXUmidNumber 返回 used=0、limit=20、remaining=20；原持久配置仍保留自己的 cna 和已用次数。新上下文是空白会话且只属于本轮，必须用默认 session=fresh 并把原要求、files、必要上下文带全；不能同时传 session=continue、job_id 或 cancel_job_id。',
+    '2. 要继续完成原问题，下一步显式传 new_visitor:true 新开一个隔离访客上下文，再重新提交原问题。它就是实测有效的无痕方式：在同一个 Chrome 进程里只隔离浏览器存储，就会生成新的 cna 和辅助标识，页面自己发出的 getXUmidNumber 返回 used=0、limit=20、remaining=20；原持久配置仍保留自己的 cna 和已用次数。新上下文是空白会话且只属于本轮，必须用默认 session=fresh 并把原要求、files、必要上下文带全；不能同时传 session=continue、job_id、cancel_job_id 或 interrupt_job_id。',
     '3. 明确是提交前耗尽（ok=false、status=failed、error_code=VISITOR_QUOTA_EXHAUSTED）时，先向用户如实说明：当前访客上下文次数已用完，本次在该上下文里提交前被拦截，没有发出、没有被千问回答，也没有新增消耗。若用户仍要你完成这个问题，就直接用 new_visitor:true 重提原问题，并说明这是新的隔离访客上下文、不是原访客额度恢复；无需等原访客额度回来，也不必先登录。只报告工具实际给出的 error 和 quota（如 remaining=0、used/limit），缺的字段说未知，不猜额度或恢复时间。',
     '4. 每次 new_visitor:true 都新建另一份访客身份和独立额度，新上下文也不是把原访客重置或把它的旧对话搬过去。每份额度都会用完：不要无休止循环创建上下文刷次数；新上下文若仍返回 VISITOR_QUOTA_EXHAUSTED 或创建失败，如实报告实际错误与额度，由用户决定是否再开新访客或自行登录。不要反复调用 status 轮询等原访客恢复，也不要声称原访客已重置或用户已登录。',
     '5. 已经提交的本轮不要因 quota.exhausted=true 一起丢掉：ok=true、status=completed 的 answer 是已拿到的完整回答，正常交付并说明该上下文次数已用完；ok=true、status=generating 只用同一 job_id 续取完这一轮（不传 new_visitor，不另发新问题）。其他 error_code 的失败仍按真实错误处理并保留 saved_path（它只是部分正文，不是完整 answer）；若同时额度耗尽而要续写，下一步用 new_visitor:true 开新访客上下文并把原要求及已保存正文一并作为上下文，不要声称旧上下文还能继续。',
     '生成中的 heartbeat 包含 phase、stream_active、sse_bytes、idle_ms：awaiting-output 表示已提交但还没看到正文，可能正在深度思考或服务端缓冲；writing 表示已见正文且流仍在；finalizing 表示流收完等页面稳定；network-error 表示观测到非主动取消的传输失败。它是只读遥测，不含隐藏思考文本，也不能保证回答质量；静默不代表失败，不要据此重发。',
+    '',
+    '长思考、卡住与主动中断（interrupt_job_id）：',
+    '- 强制深度思考加 thinking_budget=16384 时，awaiting-output、partial_chars=0 可以持续很久。只要 heartbeat.stream_active=true 且 idle_ms 很小或 sse_bytes 仍在增长，通常说明传输仍在活动（可能在隐藏思考或服务端缓冲），不要仅因几分钟没看到正文就中断，先继续用同一 job_id 轮询，或先做不依赖该回答的工作。但传输活动不等于思路前进：字节数和网络活动只能证明传输在动，不能证明模型在推进；若反复续取后你判断它已实质停滞、再等没有价值，仍可显式止损。',
+    '- 只有同一任务已反复续取、partial_chars 长时间没有增长且你判断再等不值，或已不需要本轮剩余输出时，才可调用 qwen_ai_chat({ interrupt_job_id: "<job_id>" })。它只对仍在运行的任务有效：点击页面可见的「停止生成」按钮并确认停止，保留截至中止的可见正文并内联为 partial_output；任务以 ok=true、status=interrupted 结束。有可见正文时会内联为 partial_output，可保留下来作为续写前缀；若正文还在隐藏思考里、一个字也没显示，则拿不到隐藏内容可保存，但这仍可用于尝试唤醒常驻会话。它不是 cancel_job_id：不删除快照，但也不是正常完成、平台失败或上游确认截断。已经自然 completed/failed/cancelled 的任务不会因此改写为 interrupted；若停止没生效，返回 failed（error_code=INTERRUPT_FAILED 或 INTERRUPT_NOT_ACTIVE），原任务仍可用 job_id 续取，此时不要发「继续」。',
+    '- 中止后若要千问顺着已显示的部分继续：当 interrupted.continuation="session_continue"（普通常驻会话且有可见正文）时，可再调用 qwen_ai_chat({ prompt: "继续", session: "continue", timeout_ms: 300000 })，即在同一个健康会话里发出新消息「继续」。不要用 job_id 去等 interrupted 任务变成完成，此时也不要用 session=fresh（那会另起无原回答的会话）。',
+    '- 若 interrupted.continuation="session_continue_no_visible"：这是普通常驻会话，但停止时页面一个可见正文都没有，插件手里没有 partial_output 可作前缀——最常见的就是仍卡在隐藏思考或服务端缓冲、正文还没出现。可以再做一次有损尝试：调用 qwen_ai_chat({ prompt: "继续", session: "continue", timeout_ms: 300000 })，让平台基于它自己可能保留的隐藏进度往下写。插件不能保证平台保留了进度或一定成功；结果可能仍为空、重复、从半句开始或跳过推理，而且你没有本地前缀可核对。即使返回非空，也只能说这是停止后重新提示拿到的内容，不能声称已恢复被中断的全部思考，更不能冒充完整原回答。若你需要完整交付，优先用 session:"fresh" 带原要求、文件与已知上下文重提或自己接手；不要在空正文上反复 interrupt+继续。',
+    '- 特例：若 interrupted.continuation="fresh_with_partial"，或原任务用了 new_visitor:true，则它运行在一次性隔离访客上下文里，停止后上下文已释放；不能用 session:"continue" 发「继续」（它接不到原隔离对话）。改用 qwen_ai_chat({ prompt: 含原任务要求、必要资料与 partial_output 已写前缀的续写指令, session:"fresh", new_visitor:true 按需可选, timeout_ms:300000 }) 在新的访客上下文从断点接着写，并要求不要重复已有前缀；同样把返回的续写段接回 partial_output 并核对。',
+    '- 「继续」是同一对话的新一轮：它的 completed answer 只包含续写出来的新文本，不含中断前的正文。必须把 interrupted 返回的 partial_output 当作前半，把续写 answer 接在后面并检查衔接、重复和未闭合代码块；不能把续写段单独冒充完整回答，也不能未经核对声称拼出的代码可编译。实机验证出现过「页面可见正文停在前面、发『继续』却从更靠后的编号开始」，中间一段没有显示：平台可能按它内部已推进但未显示给页面的进度接着写，不能假定『继续』一定从可见正文末尾开始。必须检查续写的首尾与可见末尾是否连续；有缺口/重复时不要把两段拼接冒充连续答案，可在同一会话再发一条具体纠正指令，明确写出可见正文停在哪里、缺少哪些编号/段落、不要重复已有部分也不要越过缺口，只补缺失区间并再次核对；或改用 fresh 带原要求与已保留前缀重写。不要用 interrupt+继续 定期刷进度或重复试探。',
     '',
     '长回答与 timeout_ms（只表示单次等待预算，不是生成上限，也不是输出截断）：',
     `- 正常完成：ok=true、status=completed，answer 是完整正文并带 usage；默认 timeout_ms=${config.timeoutMs}，大文件或长任务可按需给 300000。`,
     '- 预算到期但千问仍在生成：返回 ok=true、status=generating、job_id、partial_chars（到期时的字符数快照，仅进度，不是正文）。这不是失败，也不是截断；原回答在后台继续生成。',
     '- 此时绝对不要发「继续」「请接着写」或重复原问题，也不要用新 prompt 重试：那会另起一轮甚至刷新页面。',
     '- 续取：调用 qwen_ai_chat，参数只传 job_id 和可选 timeout_ms（如 60000）。已完成会立刻返回完整 answer 和 usage；还在生成则等这次预算，再次返回同一 job_id。可重复轮询到 completed。',
-    '- 在未完成任务取走或取消前，不带 job_id 的新 prompt 会被拒绝并返回该 job_id，不会覆盖原对话。确需放弃原任务才用 cancel_job_id；取消会删除该任务的快照。',
+    '- 在未完成任务取走或取消前，不带 job_id 的新 prompt 会被拒绝并返回该 job_id，不会覆盖原对话。确需放弃原任务才用 cancel_job_id；取消会删除该任务的快照且不可续写。仅想中止当前输出并保留可见正文以便续写时用 interrupt_job_id。',
     '',
     '边生成边保存（网络错误丢失页面前正文的保险）：',
     '- 收集期间每次看到新增正文，就原子更新任务自己的 Markdown 快照，默认在 ~/.dsh/qwen-ai-chat/checkpoints（可由 saveDir 配置）。generating 结果会带 saved_path 和 saved_chars；这时它只是仍在增长的预览，不是完整 answer。',
@@ -426,19 +436,20 @@ const CHAT_OUTPUT = {
       ok: { type: 'boolean' },
       status: {
         type: 'string',
-        enum: ['completed', 'generating', 'cancelled', 'failed'],
-        description: '任务状态：completed=有完整回答；generating=仍在后台生成，用 job_id 续取，不是截断；cancelled=已显式取消；failed=失败。',
+        enum: ['completed', 'generating', 'cancelled', 'interrupted', 'failed'],
+        description: '任务状态：completed=有完整回答；generating=仍在后台生成，用 job_id 续取，不是截断；cancelled=已显式取消并删除快照；interrupted=调用方主动停止当前输出，有可见正文时保留在 partial_output（隐藏思考阶段停止时可为 0 字符），不是完整 answer 也不是失败，不能直接交付；failed=失败。',
       },
-      job_id: { type: 'string', description: '未完成任务的后台句柄；后续用同名字段 qwen_ai_chat({job_id}) 续取，不要重发 prompt。' },
+      job_id: { type: 'string', description: '任务标识与句柄。generating 时用同名字段 qwen_ai_chat({job_id}) 续取原任务；completed/failed/cancelled/interrupted 后也可重复领取缓存结果；不要拿 prompt 当 job_id 传。' },
       waited_ms: { type: 'number', description: '这一次调用已等待的毫秒数（status=generating 时有效）。' },
-      partial_chars: { type: 'number', description: 'generating/failed 时已确认可见或已保留到磁盘的字符数，仅供进度或恢复判断；不是完整 answer，不要当作最终结果交付。' },
-      saved_path: { type: 'string', description: '任务 Markdown 快照的绝对路径。generating 时是后台边生成边写入的部分正文（文件仍可能继续增长，不是完整答案，也不是最终 result）；failed 时是错误前最后成功保存的部分正文，可用文件读取工具读回继续；completed 时是完整回答的备份。' },
-      saved_chars: { type: 'number', description: '最近一次上报时 saved_path 对应文件已持久化的字符数。原收集进程在后台可能已继续写入更多，磁盘实际内容以文件为准；failed 的 saved_chars 是错误前最终成功落盘值。' },
-      partial_output: { type: 'string', description: '仅 failed 且错误前有正文成功落盘时出现：从 saved_path 读出的已落盘部分正文原文，已内联在返回里，可直接评审或作为续写素材，不必再读文件。它不是完整 answer，也不是上游确认截断，可能停在句子/代码中间；缺失但仍有 saved_path 时可读取该文件核对。' },
+      partial_chars: { type: 'number', description: 'generating/failed/interrupted 时已确认可见或已保留到磁盘的字符数，仅供进度或恢复判断；interrupted 时是保留的可见部分正文长度（可能为 0）；不是完整 answer，不要当作最终结果交付。' },
+      saved_path: { type: 'string', description: '任务 Markdown 快照的绝对路径。generating 时是后台边生成边写入的部分正文（文件仍可能继续增长，不是完整答案，也不是最终 result）；failed 时是错误前最后成功保存的部分正文；interrupted 时是主动停止后保留的可见正文快照（状态标记为 interrupted，不是完成）；completed 时是完整回答的备份。' },
+      saved_chars: { type: 'number', description: '最近一次上报时 saved_path 对应文件已持久化的字符数。原收集进程在后台可能已继续写入更多，磁盘实际内容以文件为准；failed 的 saved_chars 是错误前最终成功落盘值；interrupted 的 saved_chars 是父进程纠偏后写入的中断快照字符数，应与保留的 partial_output 一致，写盘失败时看 save_error。' },
+      continuation: { type: 'string', enum: ['session_continue', 'session_continue_no_visible', 'fresh_with_partial'], description: 'interrupted 时说明可用的恢复方式（没有可行路径时省略）：session_continue=普通常驻会话且有可见正文 partial_output，可用 prompt:"继续"、session:"continue" 在同一会话发出新一轮；session_continue_no_visible=普通常驻会话但停止时没有任何可见正文（典型为仍卡在隐藏思考/缓冲），插件没有可内联或保存的前缀，可以把同会话「继续」当作有损唤醒尝试，平台可能保留也可能已丢失内部进度，结果未保证，不能声称恢复全部思考或把返回内容单独当完整原回答；fresh_with_partial=该任务用了 new_visitor:true 的一次性隔离访客上下文且保留了可见正文，停止后一次性隔离访客上下文已随停止释放，不能 session:"continue"，须用 session:"fresh"（如需新隔离访客可带 new_visitor:true）在 prompt 里附原要求与 partial_output 已写前缀，要求从断点续写不重复已有部分。任何续写返回的都只是新文本：有可见前缀时必须接回 partial_output 并核对，实机曾出现 session_continue 的「继续」越过可见断点、跳过未显示区间，不能假设一定紧接可见末尾，发现缺口应按 render 的警告纠正或改用 fresh 重写。' },
+      partial_output: { type: 'string', description: '仅 failed 或 interrupted 且能保留正文时出现：已保留的部分正文原文内联在返回里，可直接评审或作为续写素材，不必再读文件。failed 时是错误前最后落盘的快照；interrupted 时是点击「停止生成」后保留的可见正文（可能来自停止页面、收集器已交出的成功正文或最新磁盘快照中较长者）；写盘成功时同时给出 saved_path/saved_chars，写盘失败时看 save_error 并以返回的 partial_output 为准。它不是完整 answer，也不是上游确认截断，可能停在句子/代码中间；只有 failed 且 partial_output 缺失但仍有 saved_path 时才读取该文件核对；interrupted 完全没有该字段表示没有可见正文可保留（不等于平台内部一定没有隐藏进度，见 continuation）。' },
       save_error: { type: 'string', description: '磁盘快照写入失败的原始错误；仅写入失败时出现，此时不能把旧的 saved_chars 当成最新进度。' },
-      error_code: { type: 'string', description: 'failed 时的原始错误码：页面错误如 SSE_TRANSPORT；插件自己的可判定原因如 VISITOR_QUOTA_EXHAUSTED、COMPOSER_READONLY、PAGE_NOT_READY、NO_ACTIVE_CONVERSATION、THINKING_NOT_ENABLED、THINKING_BUDGET_NOT_SET、CDP_STREAM_FAILED。' },
+      error_code: { type: 'string', description: 'failed 时的原始错误码：页面错误如 SSE_TRANSPORT；插件自己的可判定原因如 VISITOR_QUOTA_EXHAUSTED、COMPOSER_READONLY、PAGE_NOT_READY、NO_ACTIVE_CONVERSATION、THINKING_NOT_ENABLED、THINKING_BUDGET_NOT_SET、CDP_STREAM_FAILED。interrupt_job_id 未能完成动作时返回 INTERRUPT_FAILED、INTERRUPT_NOT_ACTIVE 或 INTERRUPT_IN_PROGRESS；它们只说明中断动作没做成，不是原回答的平台失败，原任务仍按原 job_id 管理、可继续续取。' },
       request_id: { type: 'string', description: 'failed 时平台错误附带的 RequestId，便于定位。' },
-      answer: { type: 'string', description: '仅 status=completed 时为完整最终回答。generating 不会带半截 answer。' },
+      answer: { type: 'string', description: '仅 status=completed 时为完整最终回答。generating 不会带半截 answer；interrupted 只带 partial_output，不带 answer。' },
       files: { type: 'array', items: { type: 'string' } },
       injected_bytes: { type: 'number' },
       message_chars: { type: 'number' },
@@ -468,7 +479,8 @@ const CHAT_OUTPUT = {
   },
   render: (_args, value) => {
     if (!value.ok) {
-      const head = `千问 AI 平台调用失败：${value.error || '未知错误'}`
+      const interruptIssue = typeof value.error_code === 'string' && value.error_code.startsWith('INTERRUPT_')
+      const head = interruptIssue ? `${value.error || '中断操作未完成'}` : `千问 AI 平台调用失败：${value.error || '未知错误'}`
       const codeLine = value.error_code ? `错误码：${value.error_code}${value.request_id ? ` · RequestId：${value.request_id}` : ''}` : ''
       const quotaLine = describeQuota(value.quota)
       const heartbeatLine = describeHeartbeat(value.heartbeat)
@@ -522,8 +534,49 @@ const CHAT_OUTPUT = {
           ...[describeHeartbeat(value.heartbeat), describeQuota(value.quota)].filter(Boolean),
           `任务 job_id：${value.job_id}`,
           `下一步：调用 qwen_ai_chat({ job_id: ${value.job_id}, timeout_ms: 60000 })。若仍未完成会继续返回同一 job_id；完成后返回完整 answer。`,
+          `只有反复续取仍看不到进展、你判断再等已不值得时，才用 qwen_ai_chat({ interrupt_job_id: "${value.job_id}" }) 主动停止；awaiting-output 或网络仍在活动通常说明还在深度思考或传输，不要仅因等待久而中断，但传输活动不等于思路前进，确实长期实质停滞可止损。`,
         ].join('\n'),
       }]
+    }
+    if (value.status === 'interrupted') {
+      const kept = typeof value.partial_output === 'string' && value.partial_output.length > 0 ? value.partial_output : ''
+      const lines = [
+        `千问输出已被主动中止（${value.job_id || '未知任务'}）：已点击页面「停止生成」并确认停止，保留截至中止的可见正文。`,
+        '这是调用方主动打断当前一轮，不是正常完成，不是平台失败，也不是上游确认截断；不能当作完整回答交付。',
+      ]
+      if (value.save_error) lines.push(`磁盘快照写入有警告：${value.save_error}。以上保留内容以返回或内存中已捕获的可见正文为准，不要把磁盘旧内容当最新。`)
+      if (kept) {
+        lines.push(
+          `已保留部分输出：${kept.length} 字符${value.saved_path ? ` · 磁盘快照：${value.saved_path}` : ''}`,
+          '已保留的部分正文全文直接内联在下方，不需要再读取文件：',
+          '----- 已落盘部分正文开始 -----',
+          kept,
+          '----- 已落盘部分正文结束 -----',
+        )
+        if (value.continuation === 'fresh_with_partial') {
+          lines.push(
+            '这次任务用了 new_visitor:true，是一次性隔离访客上下文，已随主动停止释放；不能用 session:"continue" 发「继续」，那接不到原隔离对话。',
+            '若要续写：改用 session:"fresh"（如原常驻访客额度已耗尽或仍需隔离，再加 new_visitor:true 新开一份隔离上下文），在 prompt 里带原任务要求、必要资料，并把上面 partial_output 明确作为已写好的前缀，要求只从断点往下写、不要重复已有部分。',
+          )
+        } else {
+          lines.push('若要让千问顺着这段已显示的正文继续：下一步调用 qwen_ai_chat({ prompt: "继续", session: "continue", timeout_ms: 300000 })，在同一会话发出新消息「继续」。')
+        }
+        lines.push('续写是新一轮生成：completed 的 answer 只是新写出来的文本，不包含上面这段前缀。必须把它接在 partial_output 之后并检查衔接、重复与未闭合代码块；不要把续写段单独当原答案，也不要未经核对声称拼出的代码可编译。隐藏的思考过程已被中止且不会恢复，只能从可见正文往下续。实机验证曾出现可见正文只显示到一项，平台却按未显示的内部进度续写、跳过中间一段的情况；不能假定『继续』一定紧接可见末尾。若结果有缺口或重复，不要把两段拼接冒充连续答案：可在同一会话再发明确纠正指令，指出可见正文停在哪里、缺少哪些编号/段落、不要重复或越过缺口，只补缺失区间并再次核对；或改用 fresh 带原要求与已保留前缀重写。')
+      } else {
+        lines.push(
+          '停止时页面没有任何可见正文：等待发生在隐藏思考或服务端缓冲里，未写入正文快照。插件没有拿到可保留的隐藏推理或草稿，不能提供 partial_output 前缀，也无法确认平台内部进度是否丢失。',
+        )
+        if (value.continuation === 'session_continue_no_visible') {
+          lines.push(
+            '如果这是它长时间停在隐藏思考、看起来不再前进而做的止损：可以再做一次有损的唤醒尝试，调用 qwen_ai_chat({ prompt: "继续", session: "continue", timeout_ms: 300000 })。它只是重新提示平台继续，不是恢复已保存的前缀。',
+            '平台可能保留了内部进度而接着写，也可能已经丢掉，结果可能仍为空、重复、从半句中间开始或跳过推理；即使返回非空，也只能说明重新提示拿到了这段文字，不能声称找回了原思考全过程，更不能当成完整原回答交付。若需要完整结果，优先用 session:"fresh" 带原要求、必要文件与已知上下文重提，或由你自己接手。',
+            '不要在空正文上反复 interrupt+继续 刷进度；连续尝试仍无有效内容时改用 fresh 或换人接手。',
+          )
+        } else {
+          lines.push('这个任务没有可用的同会话续写路径（例如一次性隔离访客上下文已随停止释放）。若要重做，用 session:"fresh" 并把原要求、必要文件和相关上下文带全重新提问，或由你自己接手；不要在空正文上反复 interrupt+继续。')
+        }
+      }
+      return [{ type: 'text', text: lines.join('\n') }]
     }
     if (value.status === 'cancelled') {
       return [{ type: 'text', text: `千问任务已显式取消（${value.job_id || ''}）；原回答与该任务的磁盘快照已丢弃，不要向它发「继续」。` }]
@@ -622,6 +675,8 @@ export function apply(ctx, rawConfig, hooks = {}) {
   }
   const finishJob = (job, raw) => {
     if (job.status !== 'running') return
+    // 中断流程正点击停止时，原收集器可能先看到“正文稳定、流结束”并把半截当 completed；先扣住，由 interruptJob 定性。
+    if (job.interrupting) { job.deferredRaw = raw; return }
     const result = raw?.ok ? toCompletedOutput(raw) : toFailedOutput(raw?.error, raw)
     job.result = result
     job.status = result.ok ? 'completed' : 'failed'
@@ -653,10 +708,12 @@ export function apply(ctx, rawConfig, hooks = {}) {
     }
   }
 
-  function registerGeneratingJob(stage, jobId) {
+  function registerGeneratingJob(stage, jobId, { newVisitor = false } = {}) {
     const job = {
       id: jobId,
       status: 'running',
+      targetId: typeof stage.targetId === 'string' ? stage.targetId : '',
+      newVisitor: newVisitor === true,
       child: stage.child,
       done: stage.done,
       createdAt: Date.now(),
@@ -750,6 +807,7 @@ export function apply(ctx, rawConfig, hooks = {}) {
           profileDir: config.profileDir,
           homeUrl: config.homeUrl,
           autoLaunch: false,
+          ...(job.targetId ? { targetId: job.targetId } : {}),
         })
         await bridge.connect()
         await bridge.stopGenerating()
@@ -762,6 +820,98 @@ export function apply(ctx, rawConfig, hooks = {}) {
       discardCheckpoint(config.saveDir, job.id)
     }
     return job.result
+  }
+
+  /**
+   * 主动中止一轮（不是取消）：点页面「停止生成」并确认停下，保留此刻可见正文为 interrupted。
+   * 不自动发送「继续」：新开一轮要有独立的等待预算和可审阅的返回值，由调用方在看清保留正文后显式发起。
+   */
+  async function interruptJob(job) {
+    if (job.status !== 'running') return job.result
+    if (job.interrupting) return { ok: false, status: 'failed', job_id: job.id, error_code: 'INTERRUPT_IN_PROGRESS', error: `任务 ${job.id} 正在中断处理中；没有重复点击停止或发送「继续」，请稍后用 job_id 领取结果。` }
+    job.interrupting = true
+    job.deferredRaw = null
+    let bridge = null
+    try {
+      let stoppedInfo
+      if (typeof hooks.stopGenerating === 'function') {
+        const hookResult = await hooks.stopGenerating(job)
+        stoppedInfo = hookResult && typeof hookResult === 'object' ? hookResult : { wasGenerating: true, clicked: true, stopped: true }
+      } else {
+        const { QwenAiBridge } = await import('./bridge.mjs')
+        bridge = new QwenAiBridge({ port: config.cdpPort, chromeExe: config.chromeExe, profileDir: config.profileDir, homeUrl: config.homeUrl, autoLaunch: false, ...(job.targetId ? { targetId: job.targetId } : {}) })
+        await bridge.connect()
+        stoppedInfo = await bridge.stopGenerating()
+      }
+      if (!stoppedInfo || !stoppedInfo.wasGenerating) {
+        // 页面已不在生成：多半是自然完成与中断同时发生。只归位为自然结果，绝不把自然完成伪造成 interrupted。
+        job.interrupting = false
+        const raw = job.deferredRaw; job.deferredRaw = null
+        if (raw) finishJob(job, raw)
+        if (job.status !== 'running') return job.result
+        await waitForJob(job, 5000)
+        if (job.status !== 'running') return job.result
+        return { ok: false, status: 'failed', job_id: job.id, error_code: 'INTERRUPT_NOT_ACTIVE', error: `没有中止 ${job.id}：页面已不再显示「停止生成」，任务可能正在自然收尾，本次没有点击停止也没有发「继续」。请继续用 job_id 领取原结果。` }
+      }
+      if (!stoppedInfo.stopped) {
+        job.interrupting = false
+        const raw = job.deferredRaw; job.deferredRaw = null
+        if (raw) finishJob(job, raw)
+        if (job.status !== 'running') return job.result
+        return { ok: false, status: 'failed', job_id: job.id, error_code: 'INTERRUPT_FAILED', error: `尝试停止 ${job.id} 失败：点击「停止生成」后页面仍在生成。原任务没有被中止，仍可用 job_id 续取；本次没有发「继续」，不要重复提问。` }
+      }
+      // 已确认页面停止生成。先取停止后的 DOM 可见正文，再终止收集子进程，最后由父进程把快照定为 interrupted。
+      let kept = typeof stoppedInfo.text === 'string' ? stoppedInfo.text : ''
+      if (!kept && bridge) {
+        await new Promise((resolve) => setTimeout(resolve, 250))
+        const page = await bridge.readAnswer().catch(() => null)
+        if (page && typeof page.text === 'string') kept = page.text
+      }
+      const rawBeforeKill = job.deferredRaw; job.deferredRaw = null
+      await retireCollector(job.child)
+      // 杀收集器可能让它发出 「进程已退出」之类失败事件；那不是自然结果，只接纳迟到的成功正文。
+      const lateRaw = job.deferredRaw; job.deferredRaw = null
+      for (const raw of [rawBeforeKill, lateRaw]) {
+        if (raw && raw.ok && typeof raw.answer === 'string' && raw.answer.length > kept.length) kept = raw.answer
+      }
+      const latest = job.progress || job
+      const savedBefore = latest.savedPath ? readSavedText(latest.savedPath) : ''
+      if (savedBefore.length > kept.length) kept = savedBefore
+      let info = null
+      try {
+        const cp = new AnswerCheckpoint({ dir: config.saveDir, jobId: job.id })
+        if (kept) cp.update(kept)
+        info = cp.interrupt(new Error('调用方通过 interrupt_job_id 主动中止：已点击页面停止生成；以下是截至中止的可见正文，不是完整回答。'))
+      } catch (e) { info = { saveError: e?.message || String(e) } }
+      const heartbeat = mapHeartbeat(latest.heartbeat)
+      const quota = mapQuota(latest.quota || job.quota)
+      job.interrupting = false
+      job.status = 'interrupted'
+      job.finishedAt = Date.now()
+      job.result = {
+        ok: true,
+        status: 'interrupted',
+        job_id: job.id,
+        partial_chars: kept.length,
+        ...(kept ? { partial_output: kept, continuation: job.newVisitor ? 'fresh_with_partial' : 'session_continue' } : job.newVisitor ? {} : { continuation: 'session_continue_no_visible' }),
+        ...(info?.saved && info.savedChars > 0 ? { saved_path: info.path, saved_chars: info.savedChars } : {}),
+        ...(info?.saveError ? { save_error: info.saveError } : {}),
+        ...(heartbeat ? { heartbeat } : {}),
+        ...(quota ? { quota } : {}),
+        ...(Number.isFinite(Number(latest.thinkingBudget)) ? { thinking_budget: Number(latest.thinkingBudget) } : {}),
+      }
+      notify(job)
+      return job.result
+    } catch (e) {
+      job.interrupting = false
+      const raw = job.deferredRaw; job.deferredRaw = null
+      if (raw) finishJob(job, raw)
+      if (job.status !== 'running') return job.result
+      return { ok: false, status: 'failed', job_id: job.id, error_code: 'INTERRUPT_FAILED', error: `尝试停止 ${job.id} 时出错（${e?.message || e}）；没有确认中止，也没有发「继续」。原任务可能仍在运行，请用 job_id 续取原结果。` }
+    } finally {
+      job.deferredRaw = null
+      try { bridge?.close() } catch { /* ignore */ }
+    }
   }
 
   ctx.tools.register({
@@ -787,11 +937,11 @@ export function apply(ctx, rawConfig, hooks = {}) {
         session: {
           type: 'string',
           enum: ['fresh', 'continue'],
-          description: '新 prompt 使用哪个页面会话，默认 fresh。fresh=先导航到干净会话（不延续任何旧上下文）；continue=不刷新，沿用当前页面上已完成的对话。continue 遇到生成中、只读、错误气泡、空会话或不可交互页面会明确失败，不会偷偷刷新或假装记得。仅跟 prompt 一起用，不能和 job_id/cancel_job_id 同传。',
+          description: '新 prompt 使用哪个页面会话，默认 fresh。fresh=先导航到干净会话（不延续任何旧上下文）；continue=不刷新，沿用当前页面上已完成的对话。continue 遇到生成中、只读、错误气泡、空会话或不可交互页面会明确失败，不会偷偷刷新或假装记得。仅跟 prompt 一起用，不能和 job_id/cancel_job_id/interrupt_job_id 同传。',
         },
         new_visitor: {
           type: 'boolean',
-          description: '新提问是否改用全新的隔离访客上下文（相当于在同一 Chrome 进程新开无痕存储），默认 false。true 时新建临时浏览器上下文，不读取原持久配置的 cna/额度，也不改原访客已用次数；实测新访客的 getXUmidNumber 返回 used=0、limit=20、remaining=20。原持久会话与这个新上下文互相隔离，临时上下文在本轮收集结束后释放。只能和 prompt 同用，且必须 session=fresh；不能和 session=continue、job_id、cancel_job_id 同用。',
+          description: '新提问是否改用全新的隔离访客上下文（相当于在同一 Chrome 进程新开无痕存储），默认 false。true 时新建临时浏览器上下文，不读取原持久配置的 cna/额度，也不改原访客已用次数；实测新访客的 getXUmidNumber 返回 used=0、limit=20、remaining=20。原持久会话与这个新上下文互相隔离，临时上下文在本轮收集结束后释放。只能和 prompt 同用，且必须 session=fresh；不能和 session=continue、job_id、cancel_job_id、interrupt_job_id 同用。',
         },
         job_id: {
           type: 'string',
@@ -801,6 +951,10 @@ export function apply(ctx, rawConfig, hooks = {}) {
           type: 'string',
           description: '显式放弃并停止这个仍在生成的任务。只有用户明确要求不要该回答时才用；不要拿它当超时重试手段。',
         },
+        interrupt_job_id: {
+          type: 'string',
+          description: '主动中止仍在生成的指定任务并保留已显示正文：点击页面「停止生成」，确认停止后任务以 ok=true、status=interrupted 返回，并把可见正文内联在 partial_output。它不是 cancel_job_id（取消会删快照且不可续写）。仅在同一任务反复续取仍长期无可见进展、你判断不值得再等或不需要这轮输出时使用；awaiting-output 且网络活动仍在持续通常说明还在深度思考/传输，不要仅凭几分钟没正文就停；但传输活动不等于思路在前进，若反复续取仍实质停滞、你判断再等无价值可以止损。普通常驻任务有可见正文返回 continuation=session_continue，可再调用 prompt:"继续"、session:"continue" 顺着写；若停止时一个字都没显示则返回 session_continue_no_visible，插件没拿到隐藏前缀，可把同会话「继续」当作有损唤醒尝试，可能仍为空/重复/跳段，不能声称恢复全部思考或当完整答案。用了 new_visitor:true 的一次性隔离任务有正文时返回 fresh_with_partial，上下文已释放，不能 session:continue，须用 session:"fresh"（可配 new_visitor:true）带原要求和 partial_output 已写前缀重发。任何续写结果都只是新一段，有前缀时要接在 partial_output 后并核对；实机曾出现「继续」越过可见断点、跳过未显示区间，必须检查首尾与缺口，不能假定紧接可见末尾，有缺口时按 render 指引显式纠正或 fresh 重写。不能与 prompt、files、job_id、cancel_job_id、session 或 new_visitor 同时使用。',
+        },
       },
       required: [],
     },
@@ -808,13 +962,15 @@ export function apply(ctx, rawConfig, hooks = {}) {
     async execute(args, exec) {
       const jobIdArg = typeof args?.job_id === 'string' ? args.job_id.trim() : ''
       const cancelIdArg = typeof args?.cancel_job_id === 'string' ? args.cancel_job_id.trim() : ''
+      const interruptIdArg = typeof args?.interrupt_job_id === 'string' ? args.interrupt_job_id.trim() : ''
       const prompt = typeof args?.prompt === 'string' ? args.prompt : ''
       const timeoutMs = Number(args?.timeout_ms) > 0 ? Number(args.timeout_ms) : config.timeoutMs
       if (args?.thinking !== undefined) throw new Error('thinking 已移除：qwen_ai_chat 每次提问都强制开启深度思考，不接受调用方选择或关闭')
       if (args?.new_visitor !== undefined && typeof args.new_visitor !== 'boolean') throw new Error('new_visitor 必须是布尔值 true 或 false')
       const session = args?.session === undefined ? 'fresh' : args.session
       if (session !== 'fresh' && session !== 'continue') throw new Error('session 只能是 fresh 或 continue')
-      if ((jobIdArg || cancelIdArg) && (args?.session !== undefined || args?.new_visitor !== undefined)) throw new Error('session/new_visitor 只用于带 prompt 的新提问，不能和 job_id 或 cancel_job_id 同时使用')
+      if ((jobIdArg || cancelIdArg || interruptIdArg) && (args?.session !== undefined || args?.new_visitor !== undefined)) throw new Error('session/new_visitor 只用于带 prompt 的新提问，不能和 job_id、cancel_job_id 或 interrupt_job_id 同时使用')
+      if (interruptIdArg && (jobIdArg || cancelIdArg || prompt.trim() || (Array.isArray(args?.files) && args.files.length))) throw new Error('interrupt_job_id 只能单独使用，不能和 prompt、files、job_id 或 cancel_job_id 同时使用')
       const newVisitor = args?.new_visitor === true
       if (args?.thinking_budget !== undefined) throw new Error('thinking_budget 不是模型参数：每轮自动使用配置默认值（当前 ' + config.thinkingBudget + '），不接受调用方选择或关闭')
       if (newVisitor && session === 'continue') throw new Error('new_visitor 创建的是全新空白访客上下文，不能与 session=continue 同用；请用 session=fresh 并带齐原问题和上下文')
@@ -824,6 +980,12 @@ export function apply(ctx, rawConfig, hooks = {}) {
         const job = jobs.get(cancelIdArg)
         if (!job) return toFailedOutput(`找不到任务 ${cancelIdArg}（可能已过期或 DSH 已重启）；不要再向旧任务发「继续」。`)
         return await cancelJob(job)
+      }
+
+      if (interruptIdArg) {
+        const job = jobs.get(interruptIdArg)
+        if (!job) return toFailedOutput(`找不到任务 ${interruptIdArg}（可能已过期或 DSH 已重启）；没有可中止的任务，也不会发送「继续」。`)
+        return await interruptJob(job)
       }
 
       if (jobIdArg) {
@@ -866,7 +1028,7 @@ export function apply(ctx, rawConfig, hooks = {}) {
           appMode: config.appMode,
         }, { signal: exec?.signal, timeoutMs })
         if (r.stage === 'generating') {
-          const job = registerGeneratingJob(r, jobId)
+          const job = registerGeneratingJob(r, jobId, { newVisitor })
           return pendingOutput(job, job.stageSeconds * 1000)
         }
         return r.result?.ok ? toCompletedOutput(r.result) : toFailedOutput(r.result?.error, r.result)

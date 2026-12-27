@@ -452,6 +452,8 @@ test('自动拉起 Chrome 与桌面快捷方式一致使用 --incognito --app=<u
 test('newVisitor 默认关闭；隔离模式关闭时显式释放临时浏览器上下文，并关闭页面/浏览器两条连接', async () => {
   const normal = new QwenAiBridge()
   assert.equal(normal.newVisitor, false)
+  assert.equal(normal.targetId, '')
+  assert.equal(new QwenAiBridge({ targetId: '  PAGE-123  ' }).targetId, 'PAGE-123')
   assert.equal(normal.visitorContext, null)
   assert.equal(normal._browserSession, null)
   const iso = new QwenAiBridge({ newVisitor: true })

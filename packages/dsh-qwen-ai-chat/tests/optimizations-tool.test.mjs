@@ -113,7 +113,7 @@ test('额度耗尽描述写明下一步：用 new_visitor:true 新开隔离访�
   assert.match(section, /used=0、limit=20、remaining=20/)
   assert.match(section, /原持久配置仍保留自己的 cna 和已用次数/)
   assert.match(section, /空白会话且只属于本轮/)
-  assert.match(section, /必须用默认 session=fresh.*不能同时传 session=continue、job_id 或 cancel_job_id/s)
+  assert.match(section, /必须用默认 session=fresh.*不能同时传 session=continue、job_id、cancel_job_id 或 interrupt_job_id/s)
   assert.match(section, /本次在该上下文里提交前被拦截，没有发出、没有被千问回答，也没有新增消耗/)
   assert.match(section, /若用户仍要你完成这个问题，就直接用 new_visitor:true 重提原问题/)
   assert.match(section, /新的隔离访客上下文、不是原访客额度恢复/)

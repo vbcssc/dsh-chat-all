@@ -86,6 +86,9 @@ test('qwen_ai_chat 的 schema 声明新提问、续取与取消参数', () => {
   assert.equal(chat.parameters.properties.prompt.type, 'string')
   assert.equal(chat.parameters.properties.job_id.type, 'string')
   assert.equal(chat.parameters.properties.cancel_job_id.type, 'string')
+  assert.equal(chat.parameters.properties.interrupt_job_id.type, 'string')
+  assert.match(chat.parameters.properties.interrupt_job_id.description, /停止生成/)
+  assert.match(chat.parameters.properties.interrupt_job_id.description, /不是 cancel_job_id/)
   assert.equal(chat.parameters.properties.files.type, 'array')
   assert.equal(chat.parameters.properties.files.items.type, 'string')
   assert.equal(chat.parameters.properties.timeout_ms.type, 'number')
@@ -674,13 +677,26 @@ function makeChatHost(collector, extraHooks = {}, configOverride = {}) {
 
 const sleepTick = () => new Promise((r) => setImmediate(r))
 
-test('qwen_ai_chat 输出 schema 与 render 明确区分 generating / completed / cancelled', async () => {
+test('qwen_ai_chat 输出 schema 与 render 明确区分 generating / completed / cancelled / interrupted', async () => {
   const ctx = fakeCtx()
   apply(ctx, {})
   const chat = ctx.registered.find((t) => t.name === 'qwen_ai_chat')
   const props = chat.output.schema.properties
-  assert.deepEqual(props.status.enum, ['completed', 'generating', 'cancelled', 'failed'])
-  for (const k of ['job_id', 'waited_ms', 'partial_chars', 'answer', 'truncated', 'error']) assert.ok(props[k], '缺少字段 ' + k)
+  assert.deepEqual(props.status.enum, ['completed', 'generating', 'cancelled', 'interrupted', 'failed'])
+  for (const k of ['job_id', 'waited_ms', 'partial_chars', 'partial_output', 'continuation', 'answer', 'truncated', 'error']) assert.ok(props[k], '缺少字段 ' + k)
+  assert.deepEqual(props.continuation.enum, ['session_continue', 'session_continue_no_visible', 'fresh_with_partial'])
+  assert.match(props.continuation.description, /session_continue_no_visible=普通常驻会话但停止时没有任何可见正文.*有损唤醒尝试.*不能声称恢复全部思考/s)
+  assert.match(chat.description, /session_continue_no_visible.*最常见的就是仍卡在隐藏思考.*有损尝试.*不能声称已恢复.*不能冒充完整原回答/s)
+  assert.match(chat.description, /传输活动不等于思路前进/s)
+  assert.match(props.continuation.description, /new_visitor:true.*一次性隔离访客上下文已随停止释放.*不能 session:"continue"/)
+  assert.match(chat.description, /interrupted.continuation="session_continue".*可再调用/s)
+  assert.match(chat.description, /interrupted.continuation="fresh_with_partial".*不能用 session:"continue".*partial_output/s)
+  assert.match(chat.description, /实机验证出现过.*页面可见正文停在前面.*不能假定『继续』一定从可见正文末尾开始/s)
+  assert.match(chat.description, /可在同一会话再发一条具体纠正指令.*只补缺失区间并再次核对.*或改用 fresh 带原要求与已保留前缀重写/s)
+  assert.match(props.continuation.description, /实机曾出现 session_continue 的「继续」越过可见断点.*不能假设一定紧接可见末尾/)
+  assert.match(chat.parameters.properties.interrupt_job_id.description, /实机曾出现「继续」越过可见断点.*显式纠正或 fresh 重写/)
+  assert.match(props.status.description, /interrupted=.*主动停止.*不是完整 answer 也不是失败/)
+  assert.match(props.partial_output.description, /failed 或 interrupted/)
 
   const pendingText = chat.output.render({}, { ok: true, status: 'generating', job_id: 'qwen-abc', waited_ms: 300040, partial_chars: 18432 })[0].text
   assert.match(pendingText, /仍在生成/)
@@ -688,7 +704,41 @@ test('qwen_ai_chat 输出 schema 与 render 明确区分 generating / completed 
   assert.match(pendingText, /不要发「继续」/)
   assert.match(pendingText, /qwen-abc/)
   assert.match(pendingText, /qwen_ai_chat\(\{ job_id: qwen-abc, timeout_ms: 60000 \}\)/)
+  assert.match(pendingText, /interrupt_job_id: "qwen-abc"/)
+  assert.match(pendingText, /awaiting-output 或网络仍在活动通常说明还在深度思考或传输，不要仅因等待久而中断/)
+  assert.match(pendingText, /传输活动不等于思路前进，确实长期实质停滞可止损/)
 
+  const partial = '前半段可见正文，停在代码块中间：\n```cpp\nint x = 1;'
+  const interrupted = { ok: true, status: 'interrupted', job_id: 'qwen-abc', partial_chars: partial.length, partial_output: partial, saved_path: 'C:/tmp/job.md', saved_chars: partial.length }
+  const interruptedText = chat.output.render({}, interrupted)[0].text
+  assert.match(interruptedText, /千问输出已被主动中止（qwen-abc）.*点击页面「停止生成」并确认停止/)
+  assert.match(interruptedText, /不是正常完成，不是平台失败，也不是上游确认截断/)
+  assert.ok(interruptedText.includes('----- 已落盘部分正文开始 -----\n' + partial + '\n----- 已落盘部分正文结束 -----'))
+  assert.match(interruptedText, /prompt: "继续", session: "continue", timeout_ms: 300000/)
+  assert.match(interruptedText, /续写是新一轮生成：completed 的 answer 只是新写出来的文本，不包含上面这段前缀/)
+  assert.match(interruptedText, /隐藏的思考过程已被中止且不会恢复/)
+  assert.match(interruptedText, /实机验证曾出现可见正文只显示到一项，平台却按未显示的内部进度续写、跳过中间一段/)
+  assert.match(interruptedText, /不能假定『继续』一定紧接可见末尾.*同一会话再发明确纠正指令.*只补缺失区间并再次核对/s)
+  assert.equal('answer' in interrupted, false)
+  const isolatedInterrupted = chat.output.render({}, { ...interrupted, continuation: 'fresh_with_partial' })[0].text
+  assert.match(isolatedInterrupted, /用了 new_visitor:true，是一次性隔离访客上下文，已随主动停止释放/)
+  assert.match(isolatedInterrupted, /不能用 session:"continue" 发「继续」/)
+  assert.match(isolatedInterrupted, /改用 session:"fresh".*new_visitor:true.*partial_output/s)
+  assert.doesNotMatch(isolatedInterrupted, /下一步调用 qwen_ai_chat\(\{ prompt: "继续"/)
+  assert.ok(isolatedInterrupted.includes(partial), '隔离访客也保留前缀全文供新上下文续写')
+  const hiddenInterrupted = chat.output.render({}, { ok: true, status: 'interrupted', job_id: 'qwen-empty', partial_chars: 0, continuation: 'session_continue_no_visible' })[0].text
+  assert.match(hiddenInterrupted, /停止时页面没有任何可见正文/)
+  assert.match(hiddenInterrupted, /没有拿到可保留的隐藏推理或草稿/)
+  assert.match(hiddenInterrupted, /长时间停在隐藏思考.*有损的唤醒尝试.*prompt: "继续", session: "continue", timeout_ms: 300000/s)
+  assert.match(hiddenInterrupted, /可能仍为空、重复、从半句中间开始或跳过推理/)
+  assert.match(hiddenInterrupted, /不能声称找回了原思考全过程，更不能当成完整原回答交付/)
+  assert.match(hiddenInterrupted, /优先用 session:"fresh".*自己接手/s)
+  assert.match(hiddenInterrupted, /不要在空正文上反复 interrupt\+继续/)
+  assert.doesNotMatch(hiddenInterrupted, /partial_output 前缀全文如下/)
+  const isolatedEmpty = chat.output.render({}, { ok: true, status: 'interrupted', job_id: 'qwen-empty', partial_chars: 0 })[0].text
+  assert.match(isolatedEmpty, /没有可用的同会话续写路径.*一次性隔离访客上下文已随停止释放/)
+  assert.match(isolatedEmpty, /不要在空正文上反复 interrupt\+继续/)
+  assert.doesNotMatch(isolatedEmpty, /prompt: "继续"/)
   const cancelledText = chat.output.render({}, { ok: true, status: 'cancelled', job_id: 'qwen-abc' })[0].text
   assert.match(cancelledText, /已显式取消/)
   const doneText = chat.output.render({}, { ok: true, status: 'completed', answer: '完整正文 END', seconds: 312.8 })[0].text
@@ -814,6 +864,10 @@ test('未知 job_id / cancel_job_id：明确失败，不偷偷重新提交或新
   const b = await chat.execute({ cancel_job_id: 'qwen-expired' }, {})
   assert.equal(b.ok, false)
   assert.match(b.error, /找不到任务 qwen-expired/)
+  const d = await chat.execute({ interrupt_job_id: 'qwen-expired' }, {})
+  assert.equal(d.ok, false)
+  assert.equal(d.status, 'failed')
+  assert.match(d.error, /找不到任务 qwen-expired.*没有可中止的任务/)
   assert.equal(c.calls.length, 0)
 })
 
@@ -874,6 +928,325 @@ test('cancel_job_id 显式取消：点停止、杀原收集进程、唤醒续取
   const next = await chat.execute({ prompt: '取消后开始新问题' }, {})
   assert.equal(next.status, 'completed')
   assert.equal(c.calls.length, 2)
+})
+
+test('interrupt_job_id 主动中止：点停止、保留可见正文并标 interrupted，竞态 completed 不冒充完整', async (t) => {
+  const dir = checkpointDir(t)
+  const c = makeFakeCollector()
+  const partial = '前半段可见正文，停在句子中间。\nint x = 1;'
+  let seen = null
+  const { chat } = makeChatHost(c, {
+    stopGenerating: async (job) => {
+      seen = { status: job.status, interrupting: job.interrupting }
+      // 模拟最坏竞态：原收集器已经把停止后的可见正文当成 completed 写进快照并交付。
+      const cp = new AnswerCheckpoint({ dir, jobId: job.id })
+      cp.update(partial)
+      cp.complete(partial)
+      c.finish(0, rawCompleted(job.id, partial))
+      await sleepTick()
+      return { wasGenerating: true, clicked: true, stopped: true, text: partial }
+    },
+  }, { saveDir: dir })
+  const first = await chat.execute({ prompt: '长任务' }, {})
+  const id = first.job_id
+  const r = await chat.execute({ interrupt_job_id: id }, {})
+  assert.equal(r.ok, true)
+  assert.equal(r.status, 'interrupted')
+  assert.equal(r.job_id, id)
+  assert.equal(r.partial_chars, partial.length)
+  assert.equal(r.partial_output, partial)
+  assert.equal(r.saved_chars, partial.length)
+  assert.equal(r.saved_path, path.join(dir, 'job-' + id + '.md'))
+  assert.equal('answer' in r, false)
+  assert.equal('truncated' in r, false)
+  assert.equal(r.continuation, 'session_continue', '普通常驻任务可在同会话继续')
+  assert.deepEqual(seen, { status: 'running', interrupting: true }, '停止钩子运行时任务仍 running，但已标记正在中断')
+  assert.deepEqual(c.kills, [id], '确认停止后终止原收集子进程')
+  assert.equal(fs.readFileSync(r.saved_path, 'utf8'), partial)
+  const meta = JSON.parse(fs.readFileSync(path.join(dir, 'job-' + id + '.json'), 'utf8'))
+  assert.equal(meta.status, 'interrupted')
+  assert.equal(meta.complete, false, '半截正文不能标为 completed')
+  assert.equal(meta.chars, partial.length)
+  const rendered = chat.output.render({}, r)[0].text
+  assert.ok(rendered.includes('----- 已落盘部分正文开始 -----\n' + partial + '\n----- 已落盘部分正文结束 -----'))
+  assert.match(rendered, /prompt: "继续", session: "continue", timeout_ms: 300000/)
+  assert.match(rendered, /不是正常完成，不是平台失败/)
+  const again = await chat.execute({ job_id: id }, {})
+  assert.deepEqual(again, r, '迟到的 completed 不能覆盖 interrupted 结果')
+  c.mode = 'complete'
+  const next = await chat.execute({ prompt: '继续', session: 'continue', timeout_ms: 5000 }, {})
+  assert.equal(next.ok, true)
+  assert.equal(next.status, 'completed')
+  assert.equal(c.calls.length, 2, '中断后允许新的一轮「继续」')
+  assert.equal(c.calls[1].payload.prompt, '继续')
+  assert.equal(c.calls[1].payload.session, 'continue')
+})
+
+test('interrupt_job_id 遇零可见正文（隐藏思考停滞）：常驻会话保留有损唤醒路径，明确没有前缀或恢复保证', async (t) => {
+  const dir = checkpointDir(t)
+  const c = makeFakeCollector()
+  let stopCalls = 0
+  const { chat } = makeChatHost(c, {
+    stopGenerating: async () => { stopCalls++; return { wasGenerating: true, clicked: true, stopped: true, text: '' } },
+  }, { saveDir: dir })
+  const first = await chat.execute({ prompt: '长任务' }, {})
+  const id = first.job_id
+  const r = await chat.execute({ interrupt_job_id: id }, {})
+  assert.equal(r.ok, true)
+  assert.equal(r.status, 'interrupted')
+  assert.equal(r.job_id, id)
+  assert.equal(r.partial_chars, 0)
+  assert.equal('partial_output' in r, false)
+  assert.equal('saved_chars' in r, false)
+  assert.equal('saved_path' in r, false)
+  assert.equal('answer' in r, false)
+  assert.equal(r.continuation, 'session_continue_no_visible', '普通常驻会话可做一次有损唤醒，不表示已取得正文')
+  assert.equal(stopCalls, 1)
+  assert.deepEqual(c.kills, [id])
+  const meta = JSON.parse(fs.readFileSync(path.join(dir, 'job-' + id + '.json'), 'utf8'))
+  assert.equal(meta.status, 'interrupted')
+  assert.equal(meta.complete, false)
+  assert.equal(meta.chars, 0)
+  const text = chat.output.render({}, r)[0].text
+  assert.match(text, /长时间停在隐藏思考.*有损的唤醒尝试/s)
+  assert.match(text, /prompt: "继续", session: "continue", timeout_ms: 300000/)
+  assert.match(text, /不能声称找回了原思考全过程，更不能当成完整原回答交付/)
+  assert.match(text, /优先用 session:"fresh"/)
+  assert.match(text, /不要在空正文上反复 interrupt\+继续/)
+  c.mode = 'complete'
+  const next = await chat.execute({ prompt: '继续', session: 'continue', timeout_ms: 5000 }, {})
+  assert.equal(next.status, 'completed', '零正文中断后允许一次显式同会话继续尝试')
+  assert.equal(c.calls.length, 2)
+  assert.equal(c.calls[1].payload.prompt, '继续')
+  assert.equal(c.calls[1].payload.session, 'continue')
+})
+
+test('new_visitor:true 且零可见正文：隔离上下文释放后不提供同会话「继续」，只建议 fresh 或接手', async (t) => {
+  const dir = checkpointDir(t)
+  const c = makeFakeCollector()
+  c.stageExtra = { targetId: 'TARGET-ISO-EMPTY' }
+  const { chat } = makeChatHost(c, {
+    stopGenerating: async () => ({ wasGenerating: true, clicked: true, stopped: true, text: '' }),
+  }, { saveDir: dir })
+  const first = await chat.execute({ prompt: '隔离访客仍在思考', new_visitor: true }, {})
+  const r = await chat.execute({ interrupt_job_id: first.job_id }, {})
+  assert.equal(r.ok, true)
+  assert.equal(r.status, 'interrupted')
+  assert.equal(r.partial_chars, 0)
+  assert.equal('partial_output' in r, false)
+  assert.equal('continuation' in r, false, '一次性上下文已释放，不存在可唤醒的同会话语境')
+  const text = chat.output.render({}, r)[0].text
+  assert.match(text, /一次性隔离访客上下文已随停止释放/)
+  assert.match(text, /session:"fresh"/)
+  assert.doesNotMatch(text, /prompt: "继续"/)
+  assert.deepEqual(c.kills, [first.job_id])
+})
+
+test('new_visitor:true 的一次性隔离任务：中断保留真实 target 和正文，但 continuation=fresh_with_partial 指向新上下文', async (t) => {
+  const dir = checkpointDir(t)
+  const c = makeFakeCollector()
+  const partial = '隔离访客已显示的正文前半，继续写到一半。'
+  c.stageExtra = { targetId: 'TARGET-ISOLATED-7' }
+  let seenJob = null
+  const { chat } = makeChatHost(c, {
+    stopGenerating: async (job) => { seenJob = job; return { wasGenerating: true, clicked: true, stopped: true, text: partial } },
+  }, { saveDir: dir })
+  const first = await chat.execute({ prompt: '隔离访客长任务', new_visitor: true }, {})
+  const id = first.job_id
+  const r = await chat.execute({ interrupt_job_id: id }, {})
+  assert.equal(r.ok, true)
+  assert.equal(r.status, 'interrupted')
+  assert.equal(r.partial_output, partial)
+  assert.equal(r.continuation, 'fresh_with_partial')
+  assert.equal(seenJob.targetId, 'TARGET-ISOLATED-7')
+  assert.equal(seenJob.newVisitor, true)
+  assert.deepEqual(c.kills, [id])
+  const text = chat.output.render({}, r)[0].text
+  assert.match(text, /一次性隔离访客上下文，已随主动停止释放/)
+  assert.doesNotMatch(text, /下一步调用 qwen_ai_chat\(\{ prompt: "继续", session: "continue"/)
+  c.mode = 'complete'
+  const next = await chat.execute({ prompt: '原任务要求加已写前缀，从断点续写，不重复已有部分', session: 'fresh', new_visitor: true, timeout_ms: 5000 }, {})
+  assert.equal(next.status, 'completed')
+  assert.equal(c.calls.length, 2)
+  assert.equal(c.calls[1].payload.newVisitor, true)
+  assert.equal(c.calls[1].payload.session, 'fresh')
+  await assert.rejects(() => chat.execute({ prompt: '继续', session: 'continue', new_visitor: true }, {}), /不能与 session=continue 同用/)
+})
+
+test('interrupt_job_id 点不停时原任务继续运行；对已完成任务不误报 interrupted、不重复点停止', async (t) => {
+  const dir = checkpointDir(t)
+  const c = makeFakeCollector()
+  let stopCalls = 0
+  const { chat } = makeChatHost(c, {
+    stopGenerating: async () => {
+      stopCalls++
+      return { wasGenerating: true, clicked: true, stopped: false }
+    },
+  }, { saveDir: dir })
+  const first = await chat.execute({ prompt: '长任务' }, {})
+  const id = first.job_id
+  const r = await chat.execute({ interrupt_job_id: id }, {})
+  assert.equal(r.ok, false)
+  assert.equal(r.status, 'failed')
+  assert.equal(r.error_code, 'INTERRUPT_FAILED')
+  assert.equal(r.job_id, id)
+  assert.match(r.error, /原任务没有被中止.*仍可用 job_id 续取/)
+  assert.equal(stopCalls, 1)
+  assert.equal(c.kills.length, 0, '没有确认停止时不能杀原收集器')
+  const failedText = chat.output.render({}, r)[0].text
+  assert.match(failedText, /尝试停止/)
+  assert.match(failedText, /原任务没有被中止/)
+  assert.doesNotMatch(failedText, /千问 AI 平台调用失败/)
+  const pending = await chat.execute({ job_id: id, timeout_ms: 20 }, {})
+  assert.equal(pending.ok, true)
+  assert.equal(pending.status, 'generating')
+  c.finish(0, rawCompleted(id))
+  const done = await chat.execute({ job_id: id }, {})
+  assert.equal(done.status, 'completed')
+  assert.equal(c.calls.length, 1, '点不停不能重发或另开任务')
+  const after = await chat.execute({ interrupt_job_id: id }, {})
+  assert.equal(after.status, 'completed', '对已完成任务请求中断应返回自然完成结果')
+  assert.equal(after.answer, '最终完整回答，收尾 END。')
+  assert.equal(stopCalls, 1, '对已完成任务不得再点停止')
+  assert.equal(c.kills.length, 0)
+})
+
+test('interrupt_job_id 遇自然完成竞态：返回 completed，不伪造 interrupted', async (t) => {
+  const dir = checkpointDir(t)
+  const c = makeFakeCollector()
+  let stopCalls = 0
+  const { chat } = makeChatHost(c, {
+    stopGenerating: async (job) => {
+      stopCalls++
+      c.finish(0, rawCompleted(job.id))
+      await sleepTick()
+      return { wasGenerating: false, clicked: false, stopped: true }
+    },
+  }, { saveDir: dir })
+  const first = await chat.execute({ prompt: '刚好写完的长任务' }, {})
+  const id = first.job_id
+  const r = await chat.execute({ interrupt_job_id: id }, {})
+  assert.equal(stopCalls, 1)
+  assert.equal(r.ok, true)
+  assert.equal(r.status, 'completed')
+  assert.equal(r.answer, '最终完整回答，收尾 END。')
+  assert.equal('partial_output' in r, false)
+  assert.equal('job_id' in r, false)
+  assert.equal(c.kills.length, 0)
+  assert.equal((await chat.execute({ job_id: id }, {})).status, 'completed')
+})
+
+test('interrupt_job_id 停止后从最新 progress.savedPath 取回已落盘正文，即使初始 savedPath 为空且 DOM 读不到', async (t) => {
+  const dir = checkpointDir(t)
+  const c = makeFakeCollector()
+  const partial = '边生成边落盘的前半段，尚未完整。'
+  const { chat } = makeChatHost(c, {
+    stopGenerating: async (job) => {
+      assert.equal(job.savedPath, '', '注册时还没有保存路径')
+      const info = new AnswerCheckpoint({ dir, jobId: job.id }).update(partial)
+      assert.equal(info.saved, true)
+      job.progress.savedPath = info.path
+      job.progress.savedChars = info.chars
+      job.progress.partialChars = info.chars
+      // 模拟停止后页面正文暂时读不到，且收集器被终止前没交出最终事件。
+      return { wasGenerating: true, clicked: true, stopped: true }
+    },
+  }, { saveDir: dir })
+  const first = await chat.execute({ prompt: '长任务' }, {})
+  const id = first.job_id
+  const r = await chat.execute({ interrupt_job_id: id }, {})
+  assert.equal(r.ok, true)
+  assert.equal(r.status, 'interrupted')
+  assert.equal(r.partial_chars, partial.length)
+  assert.equal(r.partial_output, partial, '必须读最新已写盘的快照，不能因为 job.savedPath 初始为空而丢掉前半段')
+  assert.equal(r.saved_path, path.join(dir, 'job-' + id + '.md'))
+  assert.equal(r.saved_chars, partial.length)
+  assert.deepEqual(c.kills, [id])
+  assert.equal(fs.readFileSync(r.saved_path, 'utf8'), partial)
+  const meta = JSON.parse(fs.readFileSync(path.join(dir, 'job-' + id + '.json'), 'utf8'))
+  assert.equal(meta.status, 'interrupted')
+  assert.equal(meta.complete, false)
+  assert.equal(meta.chars, partial.length)
+})
+
+test('interrupt_job_id 停止钩子抛错：如实返回 INTERRUPT_FAILED，原任务仍 running 并可自然完成', async (t) => {
+  const dir = checkpointDir(t)
+  const c = makeFakeCollector()
+  let stopCalls = 0
+  const { chat } = makeChatHost(c, {
+    stopGenerating: async () => { stopCalls++; throw new Error('CDP 连接已断开') },
+  }, { saveDir: dir })
+  const first = await chat.execute({ prompt: '长任务' }, {})
+  const id = first.job_id
+  const r = await chat.execute({ interrupt_job_id: id }, {})
+  assert.equal(r.ok, false)
+  assert.equal(r.status, 'failed')
+  assert.equal(r.error_code, 'INTERRUPT_FAILED')
+  assert.match(r.error, /CDP 连接已断开/)
+  assert.match(r.error, /没有确认中止，也没有发「继续」/)
+  assert.match(r.error, /原任务可能仍在运行.*job_id 续取/)
+  assert.equal(stopCalls, 1)
+  assert.equal(c.kills.length, 0, '未确认停止不得杀收集器')
+  assert.equal(c.calls.length, 1, '不得重发或另开任务')
+  c.finish(0, rawCompleted(id))
+  const done = await chat.execute({ job_id: id }, {})
+  assert.equal(done.status, 'completed')
+  assert.equal(c.calls.length, 1)
+})
+
+test('interrupt_job_id 处理中再次请求返回 INTERRUPT_IN_PROGRESS，不重复点击停止或杀两次', async (t) => {
+  const dir = checkpointDir(t)
+  const c = makeFakeCollector()
+  const partial = '已经显示出来、值得保留的半段。'
+  let stopCalls = 0
+  let releaseHook
+  let markEntered
+  const hookGate = new Promise((resolve) => { releaseHook = resolve })
+  const entered = new Promise((resolve) => { markEntered = resolve })
+  const { chat } = makeChatHost(c, {
+    stopGenerating: async () => {
+      stopCalls++
+      markEntered()
+      await hookGate
+      return { wasGenerating: true, clicked: true, stopped: true, text: partial }
+    },
+  }, { saveDir: dir })
+  const first = await chat.execute({ prompt: '长任务' }, {})
+  const id = first.job_id
+  const pendingInterrupt = chat.execute({ interrupt_job_id: id }, {})
+  await entered
+  const during = await chat.execute({ interrupt_job_id: id }, {})
+  assert.equal(during.ok, false)
+  assert.equal(during.status, 'failed')
+  assert.equal(during.error_code, 'INTERRUPT_IN_PROGRESS')
+  assert.equal(during.job_id, id)
+  assert.match(during.error, /正在中断处理中.*没有重复点击停止或发送「继续」/)
+  assert.equal(stopCalls, 1)
+  assert.equal(c.kills.length, 0)
+  releaseHook()
+  const r = await pendingInterrupt
+  assert.equal(r.ok, true)
+  assert.equal(r.status, 'interrupted')
+  assert.equal(r.partial_output, partial)
+  assert.equal(stopCalls, 1)
+  assert.deepEqual(c.kills, [id])
+})
+
+test('interrupt_job_id 只能单独使用：不能夹带 prompt、files、job_id、cancel_job_id、session 或 new_visitor', async () => {
+  const c = makeFakeCollector()
+  const { chat } = makeChatHost(c)
+  for (const args of [
+    { interrupt_job_id: 'qwen-x', prompt: '继续' },
+    { interrupt_job_id: 'qwen-x', files: ['/abs/a.c'] },
+    { interrupt_job_id: 'qwen-x', job_id: 'qwen-x' },
+    { interrupt_job_id: 'qwen-x', cancel_job_id: 'qwen-x' },
+    { interrupt_job_id: 'qwen-x', session: 'continue' },
+    { interrupt_job_id: 'qwen-x', new_visitor: true },
+  ]) {
+    await assert.rejects(() => chat.execute(args, {}), /interrupt_job_id 只能单独使用|只用于带 prompt|不能同时使用/)
+  }
+  assert.equal(c.calls.length, 0)
+  assert.equal(c.kills.length, 0)
 })
 
 test('取消过程不支持时仍丢弃本地任务并杀收集进程，新提问不再被旧任务挡住', async () => {
