@@ -9,13 +9,13 @@
  *   {"type":"generating","jobId":"...","partialChars":123,"seconds":300,"saved_path":"...","saved_chars":123}
  *   生成期间每次看到新的正文就原子保存到 saved_path；最终 result 同样带 saved_path / saved_chars。
  *   {"type":"result","jobId":"...","ok":true,"status":"completed",...}     // 最终可交付答案
- *   {"type":"result","jobId":"...","ok":false,"error":"..."}
+ *   {"type":"result","jobId":"...","ok":false,"error":"...","partial_output":"..."}  // 失败前已落盘的部分正文内联在 partial_output
  * 发出 generating 后进程不退出、不重发，继续在同一个 CDP 连接上收集直到 result。
  * 手动直接运行则一直等到最终完成（等待预算到了会先报进度，不会把半截当答案）。
  */
 
 import { QwenAiBridge, selectChatMode, DEFAULT_PORT, DEFAULT_HOME, DEFAULT_CHROME, DEFAULT_THINKING_BUDGET, MIN_THINKING_BUDGET, MAX_THINKING_BUDGET } from '../lib/bridge.mjs'
-import { AnswerCheckpoint, DEFAULT_CHECKPOINT_DIR } from '../lib/checkpoint.mjs'
+import { AnswerCheckpoint, DEFAULT_CHECKPOINT_DIR, readSavedText } from '../lib/checkpoint.mjs'
 
 const HELP = `用法:
   node tools/chat.mjs --prompt "..." [选项]
@@ -238,6 +238,7 @@ try {
   const error = e?.message || String(e)
   checkpoint?.interrupt(e)
   const disk = savedFields(checkpoint?.info())
+  const partialOutput = disk.saved_path && disk.saved_chars > 0 ? readSavedText(disk.saved_path) : ''
   const page = e?.pageError
   const failureQuota = e?.quota || bridge?.readQuota?.()
   const failureHeartbeat = bridge?.readHeartbeat ? bridge.readHeartbeat({ visibleChars: checkpoint?.info?.().savedChars || 0 }) : null
@@ -248,6 +249,7 @@ try {
     status: 'failed',
     error,
     ...disk,
+    ...(partialOutput ? { partial_output: partialOutput } : {}),
     ...(page?.code || e?.code ? { error_code: String(page?.code || e.code) } : {}),
     ...(page?.requestId || e?.requestId ? { request_id: String(page?.requestId || e.requestId) } : {}),
     ...(failureQuota ? { quota: failureQuota } : {}),

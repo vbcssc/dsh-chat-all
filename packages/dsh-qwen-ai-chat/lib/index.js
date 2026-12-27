@@ -18,7 +18,7 @@ import { fileURLToPath } from 'node:url'
 import { randomUUID } from 'node:crypto'
 import { StringDecoder } from 'node:string_decoder'
 import { resolveRuntime } from './resolve-node.mjs'
-import { DEFAULT_CHECKPOINT_DIR, discardCheckpoint } from './checkpoint.mjs'
+import { DEFAULT_CHECKPOINT_DIR, discardCheckpoint, readSavedText } from './checkpoint.mjs'
 
 export const name = 'dsh-qwen-ai-chat'
 
@@ -111,6 +111,15 @@ export function runScript(runtime, payload, opts, scriptPath = CHAT_MJS) {
       if (handed) { resolveFinal(result); return }
       settleOuter({ stage: 'result', result })
     }
+    // 收集进程没来得及发失败结果就退出时，仍保留它已上报落盘的快照；父进程随后可从该文件内联正文。
+    const handedSavedFields = () => {
+      if (!handedStage || !handedStage.savedPath || !(handedStage.savedChars > 0)) return {}
+      return {
+        saved_path: handedStage.savedPath,
+        saved_chars: handedStage.savedChars,
+        ...(handedStage.saveError ? { save_error: handedStage.saveError } : {}),
+      }
+    }
 
     function onAbort() {
       if (handed) return
@@ -187,14 +196,14 @@ export function runScript(runtime, payload, opts, scriptPath = CHAT_MJS) {
       else opts.signal.addEventListener('abort', onAbort, { once: true })
     }
 
-    child.on('error', (e) => { deliver({ ok: false, error: 'node 子进程错误: ' + (e?.message || e) }) })
+    child.on('error', (e) => { deliver({ ok: false, error: 'node 子进程错误: ' + (e?.message || e), ...handedSavedFields() }) })
     child.on('close', () => {
       outText += decodeOut.end()
       if (outText.trim()) handleLine(outText)
       if (!finalized) {
         const stdout = Buffer.concat(out).toString('utf8').trim()
         const stderr = Buffer.concat(err).toString('utf8').trim()
-        deliver({ ok: false, error: (stderr || stdout || '执行失败（无输出）').slice(0, 1200) })
+        deliver({ ok: false, error: (stderr || stdout || '执行失败（无输出）').slice(0, 1200), ...handedSavedFields() })
       }
     })
 
@@ -242,8 +251,8 @@ function buildChatDescription(config) {
     '',
     '边生成边保存（网络错误丢失页面前正文的保险）：',
     '- 收集期间每次看到新增正文，就原子更新任务自己的 Markdown 快照，默认在 ~/.dsh/qwen-ai-chat/checkpoints（可由 saveDir 配置）。generating 结果会带 saved_path 和 saved_chars；这时它只是仍在增长的预览，不是完整 answer。',
-    '- 若平台报 SSE_TRANSPORT 等网络错误：快速返回 ok=false、status=failed，error 带真实错误码与 RequestId；磁盘保留最后一个成功落盘的快照，并返回 saved_path、saved_chars、partial_chars、job_id。它是错误发生前可见的部分正文，不能当作完整回答或“上游确认截断”。',
-    '- 网络错误后原生成已经终止，不要只发「继续」或原问题：那可能是全新的无上下文提问。若要续写，先用文件读取工具读 saved_path，把已有内容作为上下文明确要求从保存的末尾继续、不要重复已有部分；也可以由你自己接着整理/续写。只有 status=generating 才用 job_id 续取原任务。',
+    '- 若平台报 SSE_TRANSPORT 等网络错误：快速返回 ok=false、status=failed，error 带真实错误码与 RequestId；磁盘保留最后一个成功落盘的快照，并返回 saved_path、saved_chars、partial_chars、job_id。只要错误前有正文成功落盘，失败结果还会把快照全文内联在 partial_output 里（就是 saved_path 的内容，无需再调文件读取工具）——不要因为结果是 failed 就当成没有拿到任何正文；它是错误发生前可见的部分正文，不是完整 answer，不能当作完整回答或“上游确认截断”。若没有 partial_output 但有 saved_path，再用文件读取工具读该路径。',
+    '- 网络错误后原生成已经终止，不要只发「继续」或原问题：那可能是全新的无上下文提问。若要续写，直接用返回里的 partial_output（缺失时再读 saved_path），把已有内容作为上下文明确要求从保存的末尾继续、不要重复已有部分；也可以由你自己接着整理/续写。只有 status=generating 才用 job_id 续取原任务。',
     '- 快照按可见最终正文轮询保存，可能落后最后不到一个轮询周期的内容；灰色思考过程不写入；磁盘写失败会在 save_error 如实报告，不中断原收集。',
     '',
     '上下文用量：completed 结果的 usage 是本轮 console4Json 响应里的真实统计——input_tokens 是输入（含历史上下文），',
@@ -339,6 +348,11 @@ function toFailedOutput(error, raw = null) {
   Object.assign(out, mapSavedFields(raw))
   const chars = Number(raw.saved_chars)
   if (Number.isFinite(chars) && chars > 0) out.partial_chars = chars
+  if (out.saved_path && out.saved_chars > 0) {
+    // 收集器已经内联时直接沿用；旧收集器或替身只报路径时，父进程读取同一份已落盘快照兜底。
+    const inline = (typeof raw.partial_output === 'string' && raw.partial_output.trim() ? raw.partial_output : '') || readSavedText(out.saved_path)
+    if (inline) out.partial_output = inline
+  }
   if (raw.error_code) out.error_code = String(raw.error_code)
   if (raw.request_id) out.request_id = String(raw.request_id)
   if (raw.thinking) out.thinking = String(raw.thinking)
@@ -420,6 +434,7 @@ const CHAT_OUTPUT = {
       partial_chars: { type: 'number', description: 'generating/failed 时已确认可见或已保留到磁盘的字符数，仅供进度或恢复判断；不是完整 answer，不要当作最终结果交付。' },
       saved_path: { type: 'string', description: '任务 Markdown 快照的绝对路径。generating 时是后台边生成边写入的部分正文（文件仍可能继续增长，不是完整答案，也不是最终 result）；failed 时是错误前最后成功保存的部分正文，可用文件读取工具读回继续；completed 时是完整回答的备份。' },
       saved_chars: { type: 'number', description: '最近一次上报时 saved_path 对应文件已持久化的字符数。原收集进程在后台可能已继续写入更多，磁盘实际内容以文件为准；failed 的 saved_chars 是错误前最终成功落盘值。' },
+      partial_output: { type: 'string', description: '仅 failed 且错误前有正文成功落盘时出现：从 saved_path 读出的已落盘部分正文原文，已内联在返回里，可直接评审或作为续写素材，不必再读文件。它不是完整 answer，也不是上游确认截断，可能停在句子/代码中间；缺失但仍有 saved_path 时可读取该文件核对。' },
       save_error: { type: 'string', description: '磁盘快照写入失败的原始错误；仅写入失败时出现，此时不能把旧的 saved_chars 当成最新进度。' },
       error_code: { type: 'string', description: 'failed 时的原始错误码：页面错误如 SSE_TRANSPORT；插件自己的可判定原因如 VISITOR_QUOTA_EXHAUSTED、COMPOSER_READONLY、PAGE_NOT_READY、NO_ACTIVE_CONVERSATION、THINKING_NOT_ENABLED、THINKING_BUDGET_NOT_SET、CDP_STREAM_FAILED。' },
       request_id: { type: 'string', description: 'failed 时平台错误附带的 RequestId，便于定位。' },
@@ -464,6 +479,7 @@ const CHAT_OUTPUT = {
       if (!(value.saved_chars > 0 && value.saved_path)) {
         return [{ type: 'text', text: [head, codeLine, quotaLine, heartbeatLine, quotaAdvice, warn].filter(Boolean).join('\n') }]
       }
+      const inline = typeof value.partial_output === 'string' && value.partial_output.trim() ? value.partial_output : ''
       return [{
         type: 'text',
         text: [
@@ -474,7 +490,15 @@ const CHAT_OUTPUT = {
           `已保留部分输出：${value.saved_chars} 字符，磁盘快照：${value.saved_path}`,
           ...(warn ? [warn] : []),
           '这只是失败前已落盘的部分正文，不是完整 answer，也不是上游确认截断。',
-          '若要续写：先读取 saved_path，把已有内容一并作为上下文明确要求从末尾继续、不要重复已有部分；不要只发「继续」——原生成已失败，那会变成无上下文的新提问。',
+          ...(inline ? [
+            '已落盘部分正文全文直接内联在下方（就是 saved_path 的内容，无需再读取文件）：',
+            '----- 已落盘部分正文开始 -----',
+            inline,
+            '----- 已落盘部分正文结束 -----',
+            '若要续写：直接用上面内联的部分正文作为上下文，明确要求从保存的末尾继续、不要重复已有部分；需要核对原文时才读取 saved_path。不要只发「继续」——原生成已失败，那会变成无上下文的新提问。',
+          ] : [
+            '若要续写：先读取 saved_path，把已有内容一并作为上下文明确要求从末尾继续、不要重复已有部分；不要只发「继续」——原生成已失败，那会变成无上下文的新提问。',
+          ]),
         ].join('\n'),
       }]
     }

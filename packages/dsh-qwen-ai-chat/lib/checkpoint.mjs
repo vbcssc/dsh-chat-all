@@ -150,6 +150,17 @@ export class AnswerCheckpoint {
   }
 }
 
+/** 读取已落盘快照原文；文件缺失、不可读或只有空白时返回空串，调用方保留 saved_path 回退。 */
+export function readSavedText(filePath) {
+  if (typeof filePath !== 'string' || !filePath) return ''
+  try {
+    const text = fs.readFileSync(filePath, 'utf8')
+    return text.trim() ? text : ''
+  } catch {
+    return ''
+  }
+}
+
 /** 显式取消时清掉该任务自己的快照与残留临时文件。 */
 export function discardCheckpoint(dir, jobId) {
   const key = checkpointKey(jobId)

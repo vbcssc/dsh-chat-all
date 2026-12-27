@@ -29,6 +29,7 @@ const failed = {
   status: 'failed',
   error: '千问 AI 平台生成失败：网络连接中断，请检查网络后重试。（错误码：SSE_TRANSPORT，RequestId：req-fixture）',
   ...disk,
+  ...(p.partialOutput ? { partial_output: p.partialOutput } : {}),
   error_code: 'SSE_TRANSPORT',
   request_id: 'req-fixture',
 }
@@ -51,7 +52,10 @@ if (p.mode === 'result') {
   await wait(p.delayMs ?? 80)
   console.log(JSON.stringify(result))
 } else if (p.mode === 'crash') {
-  console.log(JSON.stringify({ type: 'generating', jobId: p.jobId, partialChars: 42, seconds: 300 }))
+  const crashDisk = p.savedPath
+    ? { saved_path: p.savedPath, saved_chars: p.savedChars ?? 42, ...(p.saveError ? { save_error: p.saveError } : {}) }
+    : {}
+  console.log(JSON.stringify({ type: 'generating', jobId: p.jobId, partialChars: crashDisk.saved_chars ?? 42, seconds: 300, ...crashDisk }))
   await wait(25)
   console.error('collector failed: SSE_TRANSPORT')
   process.exitCode = 2

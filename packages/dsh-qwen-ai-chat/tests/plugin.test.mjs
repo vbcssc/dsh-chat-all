@@ -7,7 +7,7 @@ import { fileURLToPath } from 'node:url'
 import { spawnSync } from 'node:child_process'
 
 import { apply, resolveConfig, mapUsage, mapSavedFields, runScript, name, inject } from '../lib/index.js'
-import { AnswerCheckpoint, DEFAULT_CHECKPOINT_DIR, checkpointKey, discardCheckpoint, normalizeCheckpointError } from '../lib/checkpoint.mjs'
+import { AnswerCheckpoint, DEFAULT_CHECKPOINT_DIR, checkpointKey, discardCheckpoint, normalizeCheckpointError, readSavedText } from '../lib/checkpoint.mjs'
 import { QwenAiBridge, selectChatMode, parseUsageFromSse, parsePageError, formatPageError, buildFileBlock, DEFAULT_PORT, DEFAULT_HOME, QWEN_AI_CONTEXT_WINDOW } from '../lib/bridge.mjs'
 
 /** 记录注册了哪些工具的假 ctx。 */
@@ -571,6 +571,44 @@ test('runScript 在 generating 后收集进程崩溃：done 变成可上报的�
   const final = await stage.done
   assert.equal(final.ok, false)
   assert.match(final.error, /collector failed: SSE_TRANSPORT/)
+})
+
+test('runScript 在 generating 后崩溃：保留已上报快照，插件失败结果从磁盘内联 partial_output', async (t) => {
+  const dir = checkpointDir(t)
+  const jobId = 'job-crash-saved'
+  const partial = '崩溃前已落盘的半截正文，停在代码块中间：int x = 1;'
+  const cp = new AnswerCheckpoint({ dir, jobId })
+  cp.update(partial)
+  cp.interrupt(new Error('collector crashed'))
+  const payload = { jobId, prompt: '长问题', mode: 'crash', savedPath: cp.path, savedChars: partial.length }
+  const stage = await runScript({ file: process.execPath, env: process.env }, payload, { timeoutMs: 2000 }, COLLECTOR_FIXTURE)
+  assert.equal(stage.stage, 'generating')
+  const final = await stage.done
+  assert.equal(final.ok, false)
+  assert.match(final.error, /collector failed: SSE_TRANSPORT/)
+  assert.equal(final.saved_path, cp.path, '子进程崩溃不能丢掉已上报的 saved_path')
+  assert.equal(final.saved_chars, partial.length)
+  let resolveDone
+  const ctx = fakeCtx()
+  apply(ctx, { timeoutMs: 5000 }, {
+    getRuntime: () => ({ file: 'fake-node-not-spawned', env: {} }),
+    runScript: async () => ({
+      stage: 'generating', jobId, partialChars: partial.length, savedPath: cp.path, savedChars: partial.length,
+      child: { kill() {} }, done: new Promise((r) => { resolveDone = r }),
+    }),
+  })
+  const chat = ctx.registered.find((x) => x.name === 'qwen_ai_chat')
+  const first = await chat.execute({ prompt: '长问题' }, {})
+  assert.equal(first.status, 'generating')
+  resolveDone(final)
+  const failed = await chat.execute({ job_id: first.job_id }, {})
+  assert.equal(failed.ok, false)
+  assert.equal(failed.status, 'failed')
+  assert.equal(failed.saved_path, cp.path)
+  assert.equal(failed.saved_chars, partial.length)
+  assert.equal(failed.partial_output, partial)
+  const rendered = chat.output.render({}, failed)[0].text
+  assert.ok(rendered.includes('----- 已落盘部分正文开始 -----\n' + partial + '\n----- 已落盘部分正文结束 -----'))
 })
 
 function makeDeferred() {
@@ -1338,6 +1376,20 @@ test('poll 等到页面空闲且全文稳定后把最终版本写为 completed �
   assert.equal(cp.info().savedChars, final.length)
 })
 
+test('readSavedText 读取真实落盘正文，缺失、不可读或只有空白时返回空串供 saved_path 回退', (t) => {
+  const dir = checkpointDir(t)
+  const cp = new AnswerCheckpoint({ dir, jobId: 'job-read-inline' })
+  assert.equal(readSavedText(cp.path), '', '未落盘时没有可内联正文')
+  cp.update('已写入正文\n第二行 END')
+  assert.equal(readSavedText(cp.path), '已写入正文\n第二行 END')
+  assert.equal(readSavedText(path.join(dir, 'missing.md')), '')
+  const blank = path.join(dir, 'blank.md')
+  fs.writeFileSync(blank, ' \n\t\n')
+  assert.equal(readSavedText(blank), '')
+  assert.equal(readSavedText(''), '')
+  assert.equal(readSavedText(null), '')
+})
+
 test('快照输出字段只映射真实保存的进度，空路径不产生 saved_path', () => {
   assert.deepEqual(mapSavedFields(null), {})
   assert.deepEqual(mapSavedFields(undefined), {})
@@ -1348,10 +1400,13 @@ test('快照输出字段只映射真实保存的进度，空路径不产生 save
   const ctx = fakeCtx()
   apply(ctx, {})
   const chat = ctx.registered.find((t) => t.name === 'qwen_ai_chat')
-  for (const key of ['saved_path', 'saved_chars', 'save_error', 'error_code', 'request_id']) assert.ok(chat.output.schema.properties[key], '缺少输出字段 ' + key)
+  for (const key of ['saved_path', 'saved_chars', 'partial_output', 'save_error', 'error_code', 'request_id']) assert.ok(chat.output.schema.properties[key], '缺少输出字段 ' + key)
+  assert.equal(chat.output.schema.properties.partial_output.type, 'string')
   assert.match(chat.description, /边生成边保存/)
   assert.match(chat.description, /原子更新任务自己的 Markdown 快照/)
   assert.match(chat.description, /SSE_TRANSPORT.*saved_path.*saved_chars/s)
+  assert.match(chat.description, /快照全文内联在 partial_output 里/)
+  assert.match(chat.description, /不要因为结果是 failed 就当成没有拿到任何正文/)
   assert.match(chat.description, /不要只发「继续」或原问题/)
 })
 
@@ -1367,6 +1422,22 @@ test('渲染区分可恢复的部分快照、完整备份与写盘警告，不�
   assert.match(failed, /先读取 saved_path/)
   assert.match(failed, /不要只发「继续」/)
   assert.doesNotMatch(failed, /写入有警告/)
+  assert.doesNotMatch(failed, /已落盘部分正文开始/, '没有内联正文时不能伪造内容块')
+
+  const inlineBody = '- 布局：先顶栏后九宫格\n- 代码示例（故意停在代码块中间）：\n```cpp\nint x = 1;'
+  const failedInline = chat.output.render({}, {
+    ok: false, status: 'failed', error: err, saved_path: 'C:\\snapshots\\part.md', saved_chars: inlineBody.length,
+    partial_output: inlineBody, partial_chars: inlineBody.length, error_code: 'SSE_TRANSPORT', request_id: 'req-render',
+  })[0].text
+  assert.match(failedInline, /调用失败：.*SSE_TRANSPORT.*req-render/)
+  assert.match(failedInline, new RegExp('已保留部分输出：' + inlineBody.length + ' 字符'))
+  assert.match(failedInline, /已落盘部分正文全文直接内联在下方/)
+  assert.ok(failedInline.includes('----- 已落盘部分正文开始 -----\n' + inlineBody + '\n----- 已落盘部分正文结束 -----'), '内联正文必须原样、无省略地放在边界标记之间')
+  assert.match(failedInline, /不是完整 answer，也不是上游确认截断/)
+  assert.match(failedInline, /直接用上面内联的部分正文作为上下文/)
+  assert.match(failedInline, /需要核对原文时才读取 saved_path/)
+  assert.doesNotMatch(failedInline, /先读取 saved_path/, '已有内联正文时不再先要求读文件')
+  assert.doesNotMatch(failedInline, /已保存为完整|完整 answer 已/)
 
   const failedWarn = chat.output.render({}, { ok: false, status: 'failed', error: err, saved_path: 'C:\\snapshots\\part.md', saved_chars: 1200, save_error: 'EPERM: state.json locked' })[0].text
   assert.match(failedWarn, /已保留部分输出：1200 字符/)
@@ -1421,7 +1492,7 @@ test('generating 输出带出实时落盘路径与警告；写盘失败不当成
   assert.match(text, /原任务仍以后台收集的最终完整 result 为准/)
 })
 
-test('generating 后的真实失败：返回错误码、RequestId、部分正文路径和最终落盘数，保留磁盘且可缓存', async (t) => {
+test('generating 后的真实失败：返回错误码、RequestId、部分正文路径和最终落盘数，内联 partial_output，保留磁盘且可缓存', async (t) => {
   const dir = checkpointDir(t)
   const partial = '已经边生成边落盘的半截正文，含第一段和第二段。'
   const c = makeFakeCollector()
@@ -1458,6 +1529,7 @@ test('generating 后的真实失败：返回错误码、RequestId、部分正文
   assert.equal(failed.saved_path, cp.path)
   assert.equal(failed.saved_chars, partial.length)
   assert.equal(failed.partial_chars, partial.length)
+  assert.equal(failed.partial_output, partial, '收集器失败事件没带内联正文时，父进程从 saved_path 读回已落盘原文')
   assert.equal('answer' in failed, false)
   assert.equal('truncated' in failed, false)
   assert.equal(fs.readFileSync(cp.path, 'utf8'), partial, '失败不能删快照或覆盖正文')
@@ -1466,7 +1538,8 @@ test('generating 后的真实失败：返回错误码、RequestId、部分正文
   const rendered = chat.output.render({}, failed)[0].text
   assert.match(rendered, /调用失败：.*SSE_TRANSPORT/)
   assert.match(rendered, new RegExp('已保留部分输出：' + partial.length + ' 字符'))
-  assert.match(rendered, /先读取 saved_path/)
+  assert.ok(rendered.includes('----- 已落盘部分正文开始 -----\n' + partial + '\n----- 已落盘部分正文结束 -----'))
+  assert.doesNotMatch(rendered, /先读取 saved_path/)
   const cached = await chat.execute({ job_id: id }, {})
   assert.deepEqual(cached, failed)
   assert.equal(c.calls.length, 1)
@@ -1510,10 +1583,38 @@ test('首次事件就是失败也保留 saved_path、错误码与 RequestId，�
   assert.equal(r.saved_path, cp.path)
   assert.equal(r.saved_chars, partial.length)
   assert.equal(r.partial_chars, partial.length)
+  assert.equal(r.partial_output, partial, '首次事件就是失败也同样内联已落盘的部分正文')
   assert.equal('answer' in r, false)
   assert.equal(fs.readFileSync(cp.path, 'utf8'), partial)
   assert.equal(checkpointMeta(cp).status, 'interrupted')
   assert.equal(checkpointMeta(cp).error.requestId, 'req-immediate-failed')
+})
+
+test('失败结果指向的快照不可读时省略 partial_output，保留 saved_path 并回退提示读盘', async (t) => {
+  const dir = checkpointDir(t)
+  const missing = path.join(dir, 'deleted-or-unreadable.md')
+  const c = makeFakeCollector()
+  const { chat } = makeChatHost(c)
+  const first = await chat.execute({ prompt: '失败后快照不可读' }, {})
+  const id = first.job_id
+  c.finish(0, {
+    type: 'result', jobId: id, ok: false, status: 'failed',
+    error: '千问 AI 平台生成失败：网络连接中断（错误码：SSE_TRANSPORT，RequestId：req-unreadable）',
+    saved_path: missing, saved_chars: 80, error_code: 'SSE_TRANSPORT', request_id: 'req-unreadable',
+  })
+  const failed = await chat.execute({ job_id: id }, {})
+  assert.equal(failed.ok, false)
+  assert.equal(failed.status, 'failed')
+  assert.equal(failed.saved_path, missing)
+  assert.equal(failed.saved_chars, 80)
+  assert.equal(failed.partial_chars, 80)
+  assert.equal('partial_output' in failed, false, '读不到磁盘文件时不能编造内联正文')
+  assert.equal('answer' in failed, false)
+  const rendered = chat.output.render({}, failed)[0].text
+  assert.match(rendered, /调用失败：.*SSE_TRANSPORT.*req-unreadable/)
+  assert.match(rendered, /已保留部分输出：80 字符/)
+  assert.match(rendered, /先读取 saved_path/)
+  assert.doesNotMatch(rendered, /已落盘部分正文开始/)
 })
 
 test('completed 输出保留最终快照备份路径并提示已另存，不混入 generating 或 truncated', async () => {
@@ -1558,7 +1659,8 @@ test('显式取消才删除该任务的磁盘快照；失败保留已在上一�
 
 test('runScript 从真实子进程事件解析 saved_path/saved_chars/save_error，并继续收到保留快照的失败结果', async () => {
   const savedPath = 'C:/snapshots/job-saved-progress.md'
-  const payload = { jobId: 'job-saved-progress', prompt: '长问题', mode: 'handoff-failed-saved', savedPath, savedChars: 12345, saveError: 'EPERM: metadata locked', delayMs: 40 }
+  const savedText = '失败前最后落盘的部分正文\n停在代码块中间'
+  const payload = { jobId: 'job-saved-progress', prompt: '长问题', mode: 'handoff-failed-saved', savedPath, savedChars: 12345, saveError: 'EPERM: metadata locked', partialOutput: savedText, delayMs: 40 }
   const stage = await runScript({ file: process.execPath, env: process.env }, payload, { timeoutMs: 2000 }, COLLECTOR_FIXTURE)
   assert.equal(stage.stage, 'generating')
   assert.equal(stage.jobId, 'job-saved-progress')
@@ -1574,6 +1676,7 @@ test('runScript 从真实子进程事件解析 saved_path/saved_chars/save_error
   assert.match(final.error, /SSE_TRANSPORT.*RequestId：req-fixture/)
   assert.equal(final.saved_path, savedPath)
   assert.equal(final.saved_chars, 12345)
+  assert.equal(final.partial_output, savedText, '子进程失败事件里的内联正文原样到达父进程')
   assert.equal(final.save_error, 'EPERM: metadata locked')
   assert.equal(final.error_code, 'SSE_TRANSPORT')
   assert.equal(final.request_id, 'req-fixture')

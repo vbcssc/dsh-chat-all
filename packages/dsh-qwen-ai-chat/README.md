@@ -61,7 +61,7 @@ chrome.exe --incognito \
 
 每轮提交前还会把参数设置里的 `thinking_budget` 设为配置 `thinkingBudget`（默认 `16384`，整数范围 `1..32768`）并回读确认；它不是模型参数，硬传 `thinking_budget` 会被拒绝。页面每次导航会把预算重置回 `4000`，所以 `fresh`、`continue` 和恢复任务每轮都要重新设置；写入或回读失败返回 `THINKING_BUDGET_NOT_SET`，本次不输入、不提交。成功结果带 `thinking_budget` 实际回读值。其他参数不修改，保持页面默认：`system` 空、`top_p` 0.8、`temperature` 0.7、`stop` 空。
 
-返回里与落盘有关的字段：`saved_path` 是任务 Markdown 快照的绝对路径；`saved_chars` 是最近一次上报时已写入该文件的字符数；`save_error` 仅在写盘失败时出现；平台页面错误还会带 `error_code`、`request_id`。`generating` 时快照仍在增长，不是完整 `answer`；`failed` 时是错误前最后保存的正文；只有 `completed` 的 `answer` 才是最终全文。
+返回里与落盘有关的字段：`saved_path` 是任务 Markdown 快照的绝对路径；`saved_chars` 是最近一次上报时已写入该文件的字符数；`save_error` 仅在写盘失败时出现；平台页面错误还会带 `error_code`、`request_id`。`failed` 且错误前有正文成功落盘时还会带 `partial_output`：它是从 `saved_path` 文件读取并直接内联在返回里的已落盘部分正文全文，不是完整 `answer`，可直接评审或作为续写素材，无需再调用文件读取工具；若快照缺失/不可读/只有空白则省略该字段并保留 `saved_path` 供重读。`generating` 时快照仍在增长，不带这份内联正文，也不是完整 `answer`；只有 `completed` 的 `answer` 才是最终全文。
 
 ### `qwen_ai_status`
 
@@ -216,7 +216,7 @@ Qwen 在 SSE 传输中断时会在回答 bubble 里显示普通文字（没有 `
     Error: 千问 AI 平台生成失败：网络连接中断，请检查网络后重试。（错误码：SSE_TRANSPORT，RequestId：aa2eeb17-...）
 
 即使已经流出了一部分正文也按失败上报，不把半截内容当完整答案；`qwen_ai_chat` 返回 `ok:false` 和这条真实错误，定位时可以直接拿 RequestId 查平台侧日志。错误前已经写出的正文不会被这条错误提示覆盖
-——生成期间它已按周期保存在磁盘快照里，失败结果会带 `saved_path` / `saved_chars`，见下节。当前只上报和保留，不自动重试，也不自动把半截丢给平台续写。
+——生成期间它已按周期保存在磁盘快照里，失败结果会带 `saved_path` / `saved_chars`，并把已落盘正文全文直接内联在 `partial_output` 里，见下节。当前不自动重试，也不自动把半截丢给平台续写。
 
 ## 边生成边保存：网络异常后还能取回部分输出
 
@@ -250,11 +250,12 @@ Qwen 在长回答过程中可能突然报 `SSE_TRANSPORT`（网络连接中断�
   "request_id": "…",
   "saved_path": "C:/Users/Administrator/.dsh/qwen-ai-chat/checkpoints/job-qwen-ddff76e5-….md",
   "saved_chars": 27345,
-  "partial_chars": 27345
+  "partial_chars": 27345,
+  "partial_output": "错误发生前已成功落盘的 27345 字符部分正文原文（完整内联，不省略）"
 }
 ```
 
-`saved_chars` / `partial_chars` 是错误发生前**最后成功落盘**的部分正文长度。若正文已写但元数据更新失败，还会带 `save_error`，恢复前应先核对磁盘文件实际内容；若一个字都没保存下来，则不返回 `saved_path` / `saved_chars`，仍返回真实错误。失败不会删除快照，也不会把网络错误提示写进正文文件。收集器无论因页面错误、连接异常还是其他调用异常退出，都从同一个 `try` 外的 `savedFields` 读取这组字段，不会因上报代码自身出错而退回 Node 堆栈。
+`saved_chars` / `partial_chars` 是错误发生前**最后成功落盘**的部分正文长度。`partial_output` 是失败结果里直接内联的已落盘正文全文：收集器失败时从快照文件读取；若失败事件只带了 `saved_path` / `saved_chars`，父进程在映射失败结果时也会从同一路径读出再内联。所以只要文件正常可读，返回对象和 render 文本都直接包含全部部分正文，不需要额外文件读取就能评审或续写；它可能停在句子、代码块或公式中间，**不是完整 `answer`，也不是上游确认截断**。若正文已写但元数据更新失败，还会带 `save_error`；此时若 Markdown 文件可读，`partial_output` 仍是磁盘上的实际正文，但仍应先核对文件；若快照缺失、不可读或只有空白，则省略 `partial_output` 而保留 `saved_path` 供回退读取；若一个字都没保存下来，则不返回 `saved_path` / `saved_chars`，仍返回真实错误。失败不会删除快照，也不会把网络错误提示写进正文文件。收集器无论因页面错误、连接异常还是其他调用异常退出，都从同一个 `try` 外的 `savedFields` 读取这组字段，不会因上报代码自身出错而退回 Node 堆栈；若收集进程在 generating 后直接崩溃、来不及发失败结果，父进程仍保留已上报的 `saved_path` / `saved_chars`（及 `save_error`），并从该文件内联 `partial_output`。
 
 **写盘失败不打断原收集。** 目录不可写等问题只让该次落盘返回 `save_error` 并在生成/完成提示中警告，原回答仍继续收集；此时不能把旧的 `saved_chars` 当成最新进度。
 
@@ -262,11 +263,11 @@ Qwen 在长回答过程中可能突然报 `SSE_TRANSPORT`（网络连接中断�
 
 1. 先看状态。`status:"generating"` 只能 `qwen_ai_chat({ job_id, timeout_ms })` 续取原回答；此时另发 prompt 会被拒绝或拿不到后台终稿。
 2. 只有 `status:"failed"` 且确有 `saved_path` 才是“部分正文 + 原生成已失败”。失败任务不能靠再等 `job_id` 复活；一次失败与一次正常截断也不同，它没有权威的完整 `answer`。
-3. 用文件读取工具读 `saved_path`，把它当作**不完整的续写素材**：可能停在句子、代码块或公式中间。若要平台接着写，必须在新问题里带足上下文（原任务要求、相关原始文件、已保存的前文，或前文最后一段及明确的衔接约定），并要求只输出后续、不要重复已有部分、补齐未闭合的结构。不要只发「继续」或原 prompt——那是一次没有失败轮次上下文的新对话，可能从零开始。
+3. 直接使用失败结果里的 `partial_output` 全文作为**不完整的续写素材**：它已内联，不需要先读文件；仅在 `partial_output` 缺失而 `saved_path` 存在（快照不可读/空白）时才用文件读取工具重读。它可能停在句子、代码块或公式中间。若要平台接着写，必须在新问题里带足上下文（原任务要求、相关原始文件、已保存的前文，或前文最后一段及明确的衔接约定），并要求只输出后续、不要重复已有部分、补齐未闭合的结构。不要只发「继续」或原 prompt——那是一次没有失败轮次上下文的新对话，可能从零开始。
 4. 快照太大、连同原始资料超过单次约 30 万字符的注入上限时，不要硬塞。可以让主模型读快照后直接在本地续写/整理，或把任务拆成更小的续写段落。任何情况下都先人工或由主模型核对续写与已保存部分的衔接，再当作完整成果。
 5. 完成后的 Markdown 备份和失败后的恢复快照都留在磁盘，跨 DSH 重启仍可手动读取（但内存里的 `job_id` 不跨重启）。只有用户明确要求放弃的 `cancel_job_id` 才会在停掉原收集进程后删除该任务的 `.md` / `.json` 及残留临时文件；其他任务与无关文件不受影响。
 
-对应实现：`lib/checkpoint.mjs` 的 `AnswerCheckpoint` / `discardCheckpoint`，`lib/bridge.mjs` 在 `waitAnswer()` 每轮正文与错误判定前及 `poll()` 每轮落盘、完成时收尾；`tools/chat.mjs` 发 `generating` / `failed` / `completed` 事件与最终结果都带保存信息；`lib/index.js` 把它映射进工具结果与 render，并在取消时清理。
+对应实现：`lib/checkpoint.mjs` 的 `AnswerCheckpoint` / `discardCheckpoint` / `readSavedText`，`lib/bridge.mjs` 在 `waitAnswer()` 每轮正文与错误判定前及 `poll()` 每轮落盘、完成时收尾；`tools/chat.mjs` 发 `generating` / `failed` / `completed` 事件与最终结果都带保存信息，失败时把已落盘正文读进 `partial_output`；`lib/index.js` 把它映射进工具结果（包括 `failed` 时读取 `saved_path` 兜底内联）与 render，并在取消时清理。
 
 入口分流也按「有没有新问题」而不是「有没有 `jobId`」：`lib/index.js` 给收集器的新任务载荷同时带 `jobId`（用于关联快照和事件）与 `prompt`，所以 `tools/chat.mjs` 用 `selectChatMode(opts)` 判定；`prompt` 非空一律走 `ask` 提交，只有单独传 `jobId` 而没有 `prompt` 才走 `poll` 等待或只读恢复。这个接线有专门回归测试，避免出现“只挂了快照事件却没有真正提交”的假 `generating`。
 
@@ -325,7 +326,7 @@ className 里有没有 `bg-neutral-100`。代价是页面换肤或改 Tailwind �
 npm test
 ```
 
-115 项自动测试，全部离线（不连 CDP、不向平台提交问题）：三组分别覆盖原插件契约与回归、桥接/页面优化、以及工具宿主层。原套件保留配置合并、工具注册、输入/输出 schema、文件块拼装、路径校验、端口状态、SSE 在途跟踪、停止按钮探针、正文稳定判定与等待到期返回 `generating`、原收集子进程后台续收、`job_id` 续取与结果缓存、usage 保留、误发「继续」/新 prompt 的覆盖保护、并发启动保护、显式取消、子进程崩溃/中止/UTF-8 跨块、SSE_TRANSPORT 页面错误解析，以及快照单调写入/原子替换/失败恢复/取消清理、真实子进程事件与最终失败路径、CLI 读 stdin 时序和新任务分流。新增覆盖：强制深度思考（旧 `autoThinking:false` 与调用方 `thinking:false` 被忽略、只有 already-on/clicked-on 才提交、unverified/no-button/error 以 `THINKING_NOT_ENABLED` 失败关闭、工具 schema/CLI 不再暴露开关）、默认 `fresh` 与显式 `continue` 的健康会话/空会话/错误气泡/忙拒绝、`newChat` 就绪判据和只读/耗尽预检、提交前再次校验空框/禁用按钮/只读/忙且不点发送、额度响应解析与页面提示校正、心跳字节/阶段/失败与主动取消区别、`CDP_STREAM_FAILED` 宽限后及时失败和页面错误优先、深度思考按钮精确复读状态、`thinkingBudget` 默认 16384/合法覆盖/非法回退、非法或写入失败不提交、工具层拒绝模型传 `thinking_budget`、CLI/stdin 范围校验、结果 `thinking_budget` 映射与渲染、结果白名单映射与渲染、`runScript` 对已交出 stage 的后续心跳/额度和最终结果更新，以及 `qwen_ai_status` 的页面健康/额度输出；还覆盖 `new_visitor` 默认关闭与工具层按次透传、只能配 `session:fresh` 且不能和续取/取消混用、提交前额度耗尽错误指向新访客上下文，以及隔离桥接关闭时释放临时浏览器上下文并关闭页面/浏览器两条连接。还覆盖自动拉起 Chrome 与 `Qwen4-Max.lnk` 一致的 `--incognito` 参数契约（含 `--app` 与普通 URL 模式）。以上自动测试全部离线，不连 CDP、不向平台发送真实提问；实机提交验收是另外单独执行的手工验收，见下。
+118 项自动测试，全部离线（不连 CDP、不向平台提交问题）：三组分别覆盖原插件契约与回归、桥接/页面优化、以及工具宿主层。原套件保留配置合并、工具注册、输入/输出 schema、文件块拼装、路径校验、端口状态、SSE 在途跟踪、停止按钮探针、正文稳定判定与等待到期返回 `generating`、原收集子进程后台续收、`job_id` 续取与结果缓存、usage 保留、误发「继续」/新 prompt 的覆盖保护、并发启动保护、显式取消、子进程崩溃/中止/UTF-8 跨块、SSE_TRANSPORT 页面错误解析，以及快照单调写入/原子替换/失败恢复/取消清理、真实子进程事件与最终失败路径、CLI 读 stdin 时序和新任务分流；还覆盖 `partial_output` 把已落盘失败正文原样内联进返回与 render（含边界标记、文件不可读/空白时省略并保留 `saved_path` 回退、父进程从 `saved_path` 读盘兜底、子进程事件透传，以及 generating 后收集进程崩溃仍保留已上报快照并内联正文）。新增覆盖：强制深度思考（旧 `autoThinking:false` 与调用方 `thinking:false` 被忽略、只有 already-on/clicked-on 才提交、unverified/no-button/error 以 `THINKING_NOT_ENABLED` 失败关闭、工具 schema/CLI 不再暴露开关）、默认 `fresh` 与显式 `continue` 的健康会话/空会话/错误气泡/忙拒绝、`newChat` 就绪判据和只读/耗尽预检、提交前再次校验空框/禁用按钮/只读/忙且不点发送、额度响应解析与页面提示校正、心跳字节/阶段/失败与主动取消区别、`CDP_STREAM_FAILED` 宽限后及时失败和页面错误优先、深度思考按钮精确复读状态、`thinkingBudget` 默认 16384/合法覆盖/非法回退、非法或写入失败不提交、工具层拒绝模型传 `thinking_budget`、CLI/stdin 范围校验、结果 `thinking_budget` 映射与渲染、结果白名单映射与渲染、`runScript` 对已交出 stage 的后续心跳/额度和最终结果更新，以及 `qwen_ai_status` 的页面健康/额度输出；还覆盖 `new_visitor` 默认关闭与工具层按次透传、只能配 `session:fresh` 且不能和续取/取消混用、提交前额度耗尽错误指向新访客上下文，以及隔离桥接关闭时释放临时浏览器上下文并关闭页面/浏览器两条连接。还覆盖自动拉起 Chrome 与 `Qwen4-Max.lnk` 一致的 `--incognito` 参数契约（含 `--app` 与普通 URL 模式）。以上自动测试全部离线，不连 CDP、不向平台发送真实提问；实机提交验收是另外单独执行的手工验收，见下。
 
 ### 实机提交验收（2026-12-25）
 
