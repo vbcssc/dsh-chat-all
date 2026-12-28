@@ -242,13 +242,13 @@ function buildChatDescription(config) {
     '3. 明确是提交前耗尽（ok=false、status=failed、error_code=VISITOR_QUOTA_EXHAUSTED）时，先向用户如实说明：当前访客上下文次数已用完，本次在该上下文里提交前被拦截，没有发出、没有被千问回答，也没有新增消耗。若用户仍要你完成这个问题，就直接用 new_visitor:true 重提原问题，并说明这是新的隔离访客上下文、不是原访客额度恢复；无需等原访客额度回来，也不必先登录。只报告工具实际给出的 error 和 quota（如 remaining=0、used/limit），缺的字段说未知，不猜额度或恢复时间。',
     '4. 每次 new_visitor:true 都新建另一份访客身份和独立额度，新上下文也不是把原访客重置或把它的旧对话搬过去。每份额度都会用完：不要无休止循环创建上下文刷次数；新上下文若仍返回 VISITOR_QUOTA_EXHAUSTED 或创建失败，如实报告实际错误与额度，由用户决定是否再开新访客或自行登录。不要反复调用 status 轮询等原访客恢复，也不要声称原访客已重置或用户已登录。',
     '5. 已经提交的本轮不要因 quota.exhausted=true 一起丢掉：ok=true、status=completed 的 answer 是已拿到的完整回答，正常交付并说明该上下文次数已用完；ok=true、status=generating 只用同一 job_id 续取完这一轮（不传 new_visitor，不另发新问题）。其他 error_code 的失败仍按真实错误处理并保留 saved_path（它只是部分正文，不是完整 answer）；若同时额度耗尽而要续写，下一步用 new_visitor:true 开新访客上下文并把原要求及已保存正文一并作为上下文，不要声称旧上下文还能继续。',
-    '生成中的 heartbeat 包含 phase、stream_active、sse_bytes、idle_ms：awaiting-output 表示已提交但还没看到正文，可能正在深度思考或服务端缓冲；writing 表示已见正文且流仍在；finalizing 表示流收完等页面稳定；network-error 表示观测到非主动取消的传输失败。它是只读遥测，不含隐藏思考文本，也不能保证回答质量；静默不代表失败，不要据此重发。',
+    '生成中的 heartbeat 包含 phase、stream_active、sse_bytes、idle_ms，以及可采样时的 thinking_bytes、thinking_idle_ms：awaiting-output 表示已提交但还没看到最终正文，可能正在深度思考或服务端缓冲；writing 表示已见正文且流仍在；finalizing 表示流收完等页面稳定；network-error 表示观测到非主动取消的传输失败。thinking_bytes 是本轮在页面思考区只读采样到的最大 UTF-8 字节数（单调累计，只有计数，不含思考正文，也不是原始隐藏推理字节或 token 数）；thinking_idle_ms 是该计数距上次增长经过的毫秒数。两者无法采样时都不出现，不能把缺失当成 0 或停滞。它是只读遥测，不保证回答质量。',
     '',
     '长思考、卡住与主动中断（interrupt_job_id）：',
-    '- 强制深度思考加 thinking_budget=16384 时，awaiting-output、partial_chars=0 可以持续很久。只要 heartbeat.stream_active=true 且 idle_ms 很小或 sse_bytes 仍在增长，通常说明传输仍在活动（可能在隐藏思考或服务端缓冲），不要仅因几分钟没看到正文就中断，先继续用同一 job_id 轮询，或先做不依赖该回答的工作。但传输活动不等于思路前进：字节数和网络活动只能证明传输在动，不能证明模型在推进；若反复续取后你判断它已实质停滞、再等没有价值，仍可显式止损。',
-    '- 只有同一任务已反复续取、partial_chars 长时间没有增长且你判断再等不值，或已不需要本轮剩余输出时，才可调用 qwen_ai_chat({ interrupt_job_id: "<job_id>" })。它只对仍在运行的任务有效：点击页面可见的「停止生成」按钮并确认停止，保留截至中止的可见正文并内联为 partial_output；任务以 ok=true、status=interrupted 结束。有可见正文时会内联为 partial_output，可保留下来作为续写前缀；若正文还在隐藏思考里、一个字也没显示，则拿不到隐藏内容可保存，但这仍可用于尝试唤醒常驻会话。它不是 cancel_job_id：不删除快照，但也不是正常完成、平台失败或上游确认截断。已经自然 completed/failed/cancelled 的任务不会因此改写为 interrupted；若停止没生效，返回 failed（error_code=INTERRUPT_FAILED 或 INTERRUPT_NOT_ACTIVE），原任务仍可用 job_id 续取，此时不要发「继续」。',
+    '- 强制深度思考加 thinking_budget=16384 时，awaiting-output、partial_chars=0 可以持续很久。判断思考是否还在输出，首选 heartbeat.thinking_bytes：反复用同一 job_id 续取时，如果 thinking_bytes 持续增大，说明思考文本仍在产出，应继续等待，不要发「继续」也不要中断。sse_bytes、idle_ms 只表示整条回答流的传输活动，可能有保活或内部数据，传输在动不等于思路在前进；partial_chars 只算可见最终正文，纯思考阶段本来就是 0。',
+    '- 需要发「继续」的信号：仍处于 awaiting-output、partial_chars=0，并且连续多次续取看到 thinking_bytes 长时间没有增长、thinking_idle_ms 随实际经过时间不断增大，说明页面上的思考输出很可能已停滞（不是刚提交后的短暂停顿；仍是观测性判据，不是平台内部推理已停止的证明）。这时若要唤醒，先用 qwen_ai_chat({ interrupt_job_id: "<job_id>" }) 主动停止僵住的当前轮；它只对仍在运行的任务有效，会点击页面「停止生成」并确认，保留截至中止的可见正文为 partial_output，任务以 ok=true、status=interrupted 结束。若正文还在隐藏思考里、一个字也没显示，则拿不到隐藏内容可保存，但普通常驻会话仍可按下文发一次「继续」尝试唤醒。若最终正文已经开始输出且 partial_chars 在增长，则不要仅因 thinking_bytes 冻结就中断。它不是 cancel_job_id：不删除快照，但也不是正常完成、平台失败或上游确认截断。已经自然 completed/failed/cancelled 的任务不会因此改写为 interrupted；若停止没生效，返回 failed（error_code=INTERRUPT_FAILED 或 INTERRUPT_NOT_ACTIVE），原任务仍可用 job_id 续取，此时不要发「继续」。',
     '- 中止后若要千问顺着已显示的部分继续：当 interrupted.continuation="session_continue"（普通常驻会话且有可见正文）时，可再调用 qwen_ai_chat({ prompt: "继续", session: "continue", timeout_ms: 300000 })，即在同一个健康会话里发出新消息「继续」。不要用 job_id 去等 interrupted 任务变成完成，此时也不要用 session=fresh（那会另起无原回答的会话）。',
-    '- 若 interrupted.continuation="session_continue_no_visible"：这是普通常驻会话，但停止时页面一个可见正文都没有，插件手里没有 partial_output 可作前缀——最常见的就是仍卡在隐藏思考或服务端缓冲、正文还没出现。可以再做一次有损尝试：调用 qwen_ai_chat({ prompt: "继续", session: "continue", timeout_ms: 300000 })，让平台基于它自己可能保留的隐藏进度往下写。插件不能保证平台保留了进度或一定成功；结果可能仍为空、重复、从半句开始或跳过推理，而且你没有本地前缀可核对。即使返回非空，也只能说这是停止后重新提示拿到的内容，不能声称已恢复被中断的全部思考，更不能冒充完整原回答。若你需要完整交付，优先用 session:"fresh" 带原要求、文件与已知上下文重提或自己接手；不要在空正文上反复 interrupt+继续。',
+    '- 若 interrupted.continuation="session_continue_no_visible"：这是普通常驻会话，但停止时页面一个可见正文都没有，插件手里没有 partial_output 可作前缀——正对应上文 thinking_bytes 长期不增长后先中断止损的情形。现在发一次「继续」做有损唤醒尝试：调用 qwen_ai_chat({ prompt: "继续", session: "continue", timeout_ms: 300000 })，让平台基于它自己可能保留的隐藏进度往下写。插件不能保证平台保留了进度或一定成功；结果可能仍为空、重复、从半句开始或跳过推理，而且你没有本地前缀可核对。即使返回非空，也只能说这是停止后重新提示拿到的内容，不能声称已恢复被中断的全部思考，更不能冒充完整原回答。若你需要完整交付，优先用 session:"fresh" 带原要求、文件与已知上下文重提或自己接手；不要在空正文上反复 interrupt+继续。',
     '- 特例：若 interrupted.continuation="fresh_with_partial"，或原任务用了 new_visitor:true，则它运行在一次性隔离访客上下文里，停止后上下文已释放；不能用 session:"continue" 发「继续」（它接不到原隔离对话）。改用 qwen_ai_chat({ prompt: 含原任务要求、必要资料与 partial_output 已写前缀的续写指令, session:"fresh", new_visitor:true 按需可选, timeout_ms:300000 }) 在新的访客上下文从断点接着写，并要求不要重复已有前缀；同样把返回的续写段接回 partial_output 并核对。',
     '- 「继续」是同一对话的新一轮：它的 completed answer 只包含续写出来的新文本，不含中断前的正文。必须把 interrupted 返回的 partial_output 当作前半，把续写 answer 接在后面并检查衔接、重复和未闭合代码块；不能把续写段单独冒充完整回答，也不能未经核对声称拼出的代码可编译。实机验证出现过「页面可见正文停在前面、发『继续』却从更靠后的编号开始」，中间一段没有显示：平台可能按它内部已推进但未显示给页面的进度接着写，不能假定『继续』一定从可见正文末尾开始。必须检查续写的首尾与可见末尾是否连续；有缺口/重复时不要把两段拼接冒充连续答案，可在同一会话再发一条具体纠正指令，明确写出可见正文停在哪里、缺少哪些编号/段落、不要重复已有部分也不要越过缺口，只补缺失区间并再次核对；或改用 fresh 带原要求与已保留前缀重写。不要用 interrupt+继续 定期刷进度或重复试探。',
     '',
@@ -261,7 +261,7 @@ function buildChatDescription(config) {
     '',
     '边生成边保存（网络错误丢失页面前正文的保险）：',
     '- 收集期间每次看到新增正文，就原子更新任务自己的 Markdown 快照，默认在 ~/.dsh/qwen-ai-chat/checkpoints（可由 saveDir 配置）。generating 结果会带 saved_path 和 saved_chars；这时它只是仍在增长的预览，不是完整 answer。',
-    '- 若平台报 SSE_TRANSPORT 等网络错误：快速返回 ok=false、status=failed，error 带真实错误码与 RequestId；磁盘保留最后一个成功落盘的快照，并返回 saved_path、saved_chars、partial_chars、job_id。只要错误前有正文成功落盘，失败结果还会把快照全文内联在 partial_output 里（就是 saved_path 的内容，无需再调文件读取工具）——不要因为结果是 failed 就当成没有拿到任何正文；它是错误发生前可见的部分正文，不是完整 answer，不能当作完整回答或“上游确认截断”。若没有 partial_output 但有 saved_path，再用文件读取工具读该路径。',
+    '- 若平台报 SSE_TRANSPORT 等网络错误：快速返回 ok=false、status=failed，error 带真实错误码与 RequestId；页面「错误详情」面板有内容时还会返回 error_detail（原文，通常是后端 JSON，可能含独立的 code、message、request_id），并附在 error 的「错误详情：」之后。向用户报告或决定下一步时要读这份详情，不能只说泛泛的「无法回答」；外层 error_code/request_id 与 error_detail 里的内层 code/request_id 可能不同，分别保留，不要拿内层的 code 覆盖外层 error_code。磁盘保留最后一个成功落盘的快照，并返回 saved_path、saved_chars、partial_chars、job_id。只要错误前有正文成功落盘，失败结果还会把快照全文内联在 partial_output 里（就是 saved_path 的内容，无需再调文件读取工具）——不要因为结果是 failed 就当成没有拿到任何正文；它是错误发生前可见的部分正文，不是完整 answer，不能当作完整回答或“上游确认截断”。若没有 partial_output 但有 saved_path，再用文件读取工具读该路径。',
     '- 网络错误后原生成已经终止，不要只发「继续」或原问题：那可能是全新的无上下文提问。若要续写，直接用返回里的 partial_output（缺失时再读 saved_path），把已有内容作为上下文明确要求从保存的末尾继续、不要重复已有部分；也可以由你自己接着整理/续写。只有 status=generating 才用 job_id 续取原任务。',
     '- 快照按可见最终正文轮询保存，可能落后最后不到一个轮询周期的内容；灰色思考过程不写入；磁盘写失败会在 save_error 如实报告，不中断原收集。',
     '',
@@ -303,13 +303,13 @@ export function mapQuota(q) {
   return Object.keys(out).length ? out : undefined
 }
 
-/** 把 bridge/子进程的实时心跳转成工具输出；不包含思考文本，只含阶段/流量/静默时长。 */
+/** 把 bridge/子进程的实时心跳转成工具输出；不包含思考文本，只含阶段、流量与静默/停滞时长。 */
 export function mapHeartbeat(h) {
   if (!h || typeof h !== 'object') return undefined
   const phases = new Set(['awaiting-submit', 'awaiting-output', 'writing', 'finalizing', 'network-error', 'unknown'])
   const out = { phase: phases.has(h.phase) ? h.phase : 'unknown' }
   if (typeof h.streamActive === 'boolean') out.stream_active = h.streamActive
-  for (const [from, to] of [['sseBytes', 'sse_bytes'], ['idleMs', 'idle_ms']]) {
+  for (const [from, to] of [['sseBytes', 'sse_bytes'], ['idleMs', 'idle_ms'], ['thinkingBytes', 'thinking_bytes'], ['thinkingIdleMs', 'thinking_idle_ms']]) {
     if (h[from] === null || h[from] === undefined) continue
     const n = Number(h[from])
     if (Number.isFinite(n) && n >= 0) out[to] = Math.round(n)
@@ -365,6 +365,7 @@ function toFailedOutput(error, raw = null) {
   }
   if (raw.error_code) out.error_code = String(raw.error_code)
   if (raw.request_id) out.request_id = String(raw.request_id)
+  if (raw.error_detail) out.error_detail = String(raw.error_detail)
   if (raw.thinking) out.thinking = String(raw.thinking)
   const quota = mapQuota(raw.quota)
   if (quota) out.quota = quota
@@ -388,12 +389,14 @@ const QUOTA_SCHEMA = {
 
 const HEARTBEAT_SCHEMA = {
   type: 'object',
-  description: '回答期间的只读心跳，只含阶段、SSE 收到字节数与网络静默时长；不包含也不落盘灰色思考正文。状态是最近一次上报时的快照。',
+  description: '回答期间的只读心跳：阶段、SSE 收到字节数与网络静默时长，以及本插件只读采样得到的思考区 UTF-8 字节数与停滞时长。只返回计数，不包含也不落盘思考正文。状态是最近一次上报时的快照。',
   properties: {
     phase: { type: 'string', enum: ['awaiting-submit', 'awaiting-output', 'writing', 'finalizing', 'network-error', 'unknown'], description: 'awaiting-submit=已准备提交；awaiting-output=回答流已有网络活动但尚未见可见正文（可能在深度思考或服务端缓冲）；writing=已见正文且仍在流式接收；finalizing=SSE 已收完但页面尚未确认稳定；network-error=回答流非主动取消的传输失败；unknown=暂无可判定信号。' },
     stream_active: { type: 'boolean', description: '是否仍有 console4Json 回答流在 CDP 中在途。' },
     sse_bytes: { type: 'number', description: '本轮 console4Json 回答流经 Network.dataReceived 观测到的累计原始传输字节（含协议/编码开销，不是可见正文字符数）。' },
-    idle_ms: { type: 'number', description: '距最近一次观测到该回答流网络活动（响应、数据块或结束事件）的毫秒数；还没观测到活动时不出现。' },
+    idle_ms: { type: 'number', description: '距最近一次观测到该回答流网络活动（响应、数据块或结束事件）的毫秒数；还没观测到活动时不出现。它是整条流的传输活动，不等于模型思考仍在前进。' },
+    thinking_bytes: { type: 'number', description: '本轮思考阶段在页面思考区只读观测到的最大 UTF-8 字节数（仅计数，不含思考正文；单调不回退，不是原始隐藏推理或 token 数）；只在采样到时出现。持续增长说明思考文本还在输出，应继续等待；awaiting-output 且 thinking_bytes 长时间不增长、thinking_idle_ms 持续增大说明输出可能停滞，可先按指引用 interrupt_job_id 停止僵住的当前轮，再发一次「继续」尝试唤醒。' },
+    thinking_idle_ms: { type: 'number', description: '距 thinking_bytes 上次增长的毫秒数；本插件开始采样时尚未增长就从本轮计时起点算起。与 thinking_bytes 同时出现。该值随续取不断变大且思考字节长时间不增长时，才是思考停滞的信号；回答已进入 writing 且 partial_chars 在增长时不要因思考区停滞而中断。' },
   },
   additionalProperties: false,
 }
@@ -424,6 +427,10 @@ function describeHeartbeat(h) {
   if (typeof h.stream_active === 'boolean') bits.push(h.stream_active ? '回答流在途' : '回答流不在途')
   if (Number.isFinite(Number(h.sse_bytes))) bits.push(`SSE 已收 ${h.sse_bytes} 字节`)
   if (Number.isFinite(Number(h.idle_ms))) bits.push(`距最近网络活动 ${h.idle_ms} ms`)
+  if (Number.isFinite(Number(h.thinking_bytes))) {
+    bits.push(`已观测思考区 ${h.thinking_bytes} 字节`)
+    if (Number.isFinite(Number(h.thinking_idle_ms))) bits.push(`思考字节已 ${h.thinking_idle_ms} ms 未增长`)
+  }
   return `心跳：${bits.join(' · ')}`
 }
 
@@ -447,8 +454,9 @@ const CHAT_OUTPUT = {
       continuation: { type: 'string', enum: ['session_continue', 'session_continue_no_visible', 'fresh_with_partial'], description: 'interrupted 时说明可用的恢复方式（没有可行路径时省略）：session_continue=普通常驻会话且有可见正文 partial_output，可用 prompt:"继续"、session:"continue" 在同一会话发出新一轮；session_continue_no_visible=普通常驻会话但停止时没有任何可见正文（典型为仍卡在隐藏思考/缓冲），插件没有可内联或保存的前缀，可以把同会话「继续」当作有损唤醒尝试，平台可能保留也可能已丢失内部进度，结果未保证，不能声称恢复全部思考或把返回内容单独当完整原回答；fresh_with_partial=该任务用了 new_visitor:true 的一次性隔离访客上下文且保留了可见正文，停止后一次性隔离访客上下文已随停止释放，不能 session:"continue"，须用 session:"fresh"（如需新隔离访客可带 new_visitor:true）在 prompt 里附原要求与 partial_output 已写前缀，要求从断点续写不重复已有部分。任何续写返回的都只是新文本：有可见前缀时必须接回 partial_output 并核对，实机曾出现 session_continue 的「继续」越过可见断点、跳过未显示区间，不能假设一定紧接可见末尾，发现缺口应按 render 的警告纠正或改用 fresh 重写。' },
       partial_output: { type: 'string', description: '仅 failed 或 interrupted 且能保留正文时出现：已保留的部分正文原文内联在返回里，可直接评审或作为续写素材，不必再读文件。failed 时是错误前最后落盘的快照；interrupted 时是点击「停止生成」后保留的可见正文（可能来自停止页面、收集器已交出的成功正文或最新磁盘快照中较长者）；写盘成功时同时给出 saved_path/saved_chars，写盘失败时看 save_error 并以返回的 partial_output 为准。它不是完整 answer，也不是上游确认截断，可能停在句子/代码中间；只有 failed 且 partial_output 缺失但仍有 saved_path 时才读取该文件核对；interrupted 完全没有该字段表示没有可见正文可保留（不等于平台内部一定没有隐藏进度，见 continuation）。' },
       save_error: { type: 'string', description: '磁盘快照写入失败的原始错误；仅写入失败时出现，此时不能把旧的 saved_chars 当成最新进度。' },
-      error_code: { type: 'string', description: 'failed 时的原始错误码：页面错误如 SSE_TRANSPORT；插件自己的可判定原因如 VISITOR_QUOTA_EXHAUSTED、COMPOSER_READONLY、PAGE_NOT_READY、NO_ACTIVE_CONVERSATION、THINKING_NOT_ENABLED、THINKING_BUDGET_NOT_SET、CDP_STREAM_FAILED。interrupt_job_id 未能完成动作时返回 INTERRUPT_FAILED、INTERRUPT_NOT_ACTIVE 或 INTERRUPT_IN_PROGRESS；它们只说明中断动作没做成，不是原回答的平台失败，原任务仍按原 job_id 管理、可继续续取。' },
-      request_id: { type: 'string', description: 'failed 时平台错误附带的 RequestId，便于定位。' },
+      error_code: { type: 'string', description: 'failed 时的外层错误码：页面错误如 SSE_TRANSPORT、10042000；插件自己的可判定原因如 VISITOR_QUOTA_EXHAUSTED、COMPOSER_READONLY、PAGE_NOT_READY、NO_ACTIVE_CONVERSATION、THINKING_NOT_ENABLED、THINKING_BUDGET_NOT_SET、CDP_STREAM_FAILED。interrupt_job_id 未能完成动作时返回 INTERRUPT_FAILED、INTERRUPT_NOT_ACTIVE 或 INTERRUPT_IN_PROGRESS；它们只说明中断动作没做成，不是原回答的平台失败，原任务仍按原 job_id 管理、可继续续取。' },
+      request_id: { type: 'string', description: 'failed 时页面外层显示的 RequestId，便于定位；与 error_detail 内层 JSON 的 request_id 可能不同，不能混用或互相覆盖。' },
+      error_detail: { type: 'string', description: 'failed 且页面「错误详情」面板有内容时出现：面板原文（通常是后端返回的 JSON，含独立的 code、message、request_id，例如 DataInspectionFailed）。外层 error 也会附上同一份详情；error_code/request_id 仍是页面外层错误码与外层 RequestId。仅来自页面错误气泡，不会从正常回答正文或隐藏思考里提取；最多保留 8000 字符，超出会截断并明确标注。' },
       answer: { type: 'string', description: '仅 status=completed 时为完整最终回答。generating 不会带半截 answer；interrupted 只带 partial_output，不带 answer。' },
       files: { type: 'array', items: { type: 'string' } },
       injected_bytes: { type: 'number' },
@@ -473,7 +481,7 @@ const CHAT_OUTPUT = {
         },
         additionalProperties: false,
       },
-      error: { type: 'string', description: 'failed 时的具体错误说明。' },
+      error: { type: 'string', description: 'failed 时的具体错误说明；平台页面有错误详情时会另起一行附上「错误详情：」原文，同时映射到 error_detail。' },
     },
     required: ['ok'],
   },
@@ -482,6 +490,8 @@ const CHAT_OUTPUT = {
       const interruptIssue = typeof value.error_code === 'string' && value.error_code.startsWith('INTERRUPT_')
       const head = interruptIssue ? `${value.error || '中断操作未完成'}` : `千问 AI 平台调用失败：${value.error || '未知错误'}`
       const codeLine = value.error_code ? `错误码：${value.error_code}${value.request_id ? ` · RequestId：${value.request_id}` : ''}` : ''
+      const errorDetail = typeof value.error_detail === 'string' ? value.error_detail.trim() : ''
+      const detailLine = errorDetail && !String(value.error || '').includes(errorDetail) ? `错误详情：${errorDetail}` : ''
       const quotaLine = describeQuota(value.quota)
       const heartbeatLine = describeHeartbeat(value.heartbeat)
       const quotaAdvice = value.error_code === 'VISITOR_QUOTA_EXHAUSTED'
@@ -489,7 +499,7 @@ const CHAT_OUTPUT = {
         : ''
       const warn = value.save_error ? `磁盘快照写入有警告：${value.save_error}。恢复前先读取快照核对实际内容，不要把内存进度当作已保存字符。` : ''
       if (!(value.saved_chars > 0 && value.saved_path)) {
-        return [{ type: 'text', text: [head, codeLine, quotaLine, heartbeatLine, quotaAdvice, warn].filter(Boolean).join('\n') }]
+        return [{ type: 'text', text: [head, codeLine, detailLine, quotaLine, heartbeatLine, quotaAdvice, warn].filter(Boolean).join('\n') }]
       }
       const inline = typeof value.partial_output === 'string' && value.partial_output.trim() ? value.partial_output : ''
       return [{
@@ -497,6 +507,7 @@ const CHAT_OUTPUT = {
         text: [
           head,
           codeLine,
+          detailLine,
           quotaLine,
           heartbeatLine,
           `已保留部分输出：${value.saved_chars} 字符，磁盘快照：${value.saved_path}`,
@@ -534,7 +545,8 @@ const CHAT_OUTPUT = {
           ...[describeHeartbeat(value.heartbeat), describeQuota(value.quota)].filter(Boolean),
           `任务 job_id：${value.job_id}`,
           `下一步：调用 qwen_ai_chat({ job_id: ${value.job_id}, timeout_ms: 60000 })。若仍未完成会继续返回同一 job_id；完成后返回完整 answer。`,
-          `只有反复续取仍看不到进展、你判断再等已不值得时，才用 qwen_ai_chat({ interrupt_job_id: "${value.job_id}" }) 主动停止；awaiting-output 或网络仍在活动通常说明还在深度思考或传输，不要仅因等待久而中断，但传输活动不等于思路前进，确实长期实质停滞可止损。`,
+          '判断思考是否还在输出看 heartbeat.thinking_bytes：续取时它持续增大＝思考仍在产出，继续等待即可；sse_bytes 只是整条流传输量，增长不等于思路在前进。',
+          '若仍在 awaiting-output、可见正文为 0，且反复续取 thinking_bytes 长时间不增长、thinking_idle_ms 持续增大，说明思考输出已停滞：可先用 qwen_ai_chat({ interrupt_job_id: "' + value.job_id + '" }) 停止僵住的当前轮；返回 interrupted 后再按其 continuation 指引发一次「继续」尝试唤醒。不要只因为等得久或网络还在传输就中断；若回答已进入 writing、partial_chars 在增长，也不要因思考字节冻结而中断。字段缺失表示尚未采样到，不可当成长时间不增长。',
         ].join('\n'),
       }]
     }

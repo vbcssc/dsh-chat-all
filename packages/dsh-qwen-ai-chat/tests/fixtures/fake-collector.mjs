@@ -33,6 +33,10 @@ const failed = {
   error_code: 'SSE_TRANSPORT',
   request_id: 'req-fixture',
 }
+if (p.errorDetail) {
+  failed.error = `${failed.error}\n错误详情：${p.errorDetail}`
+  failed.error_detail = p.errorDetail
+}
 if (p.mode === 'result') {
   console.log(JSON.stringify(result))
 } else if (p.mode === 'failed-immediate') {

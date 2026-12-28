@@ -62,7 +62,7 @@ chrome.exe --incognito \
 
 每轮提交前还会把参数设置里的 `thinking_budget` 设为配置 `thinkingBudget`（默认 `16384`，整数范围 `1..32768`）并回读确认；它不是模型参数，硬传 `thinking_budget` 会被拒绝。页面每次导航会把预算重置回 `4000`，所以 `fresh`、`continue` 和恢复任务每轮都要重新设置；写入或回读失败返回 `THINKING_BUDGET_NOT_SET`，本次不输入、不提交。成功结果带 `thinking_budget` 实际回读值。其他参数不修改，保持页面默认：`system` 空、`top_p` 0.8、`temperature` 0.7、`stop` 空。
 
-返回里与落盘有关的字段：`saved_path` 是任务 Markdown 快照的绝对路径；`saved_chars` 是最近一次上报时已写入该文件的字符数；`save_error` 仅在写盘失败时出现；平台页面错误还会带 `error_code`、`request_id`。`failed` 且错误前有正文成功落盘时还会带 `partial_output`：它是从 `saved_path` 文件读取并直接内联在返回里的已落盘部分正文全文，不是完整 `answer`，可直接评审或作为续写素材，无需再调用文件读取工具；若快照缺失/不可读/只有空白则省略该字段并保留 `saved_path` 供重读。`generating` 时快照仍在增长，不带这份内联正文，也不是完整 `answer`；只有 `completed` 的 `answer` 才是最终全文。`interrupted` 时没有 `answer`，`partial_output` 是截至主动中止的可见正文（不是完整回答，也不是平台失败）；其含义、快照状态和续写方式见下文「长思考、主动停止与『继续』」。
+返回里与落盘有关的字段：`saved_path` 是任务 Markdown 快照的绝对路径；`saved_chars` 是最近一次上报时已写入该文件的字符数；`save_error` 仅在写盘失败时出现；平台页面错误还会带 `error_code`、`request_id`；页面「错误详情」面板有内容时还带 `error_detail`（原文，通常是后端 JSON），并把同一份详情附在错误说明 `error` 的「错误详情：」之后。`failed` 且错误前有正文成功落盘时还会带 `partial_output`：它是从 `saved_path` 文件读取并直接内联在返回里的已落盘部分正文全文，不是完整 `answer`，可直接评审或作为续写素材，无需再调用文件读取工具；若快照缺失/不可读/只有空白则省略该字段并保留 `saved_path` 供重读。`generating` 时快照仍在增长，不带这份内联正文，也不是完整 `answer`；只有 `completed` 的 `answer` 才是最终全文。`interrupted` 时没有 `answer`，`partial_output` 是截至主动中止的可见正文（不是完整回答，也不是平台失败）；其含义、快照状态和续写方式见下文「长思考、主动停止与『继续』」。
 
 ### `qwen_ai_status`
 
@@ -102,7 +102,7 @@ chrome.exe --incognito \
 
 `generating` 结果会附 `heartbeat` 与 `quota`；正常 `completed` 也附结束时重新核对的 `quota` 和原有 `usage`；`failed` 若桥接仍在则保留最后的 `heartbeat` 与 `quota`（例如 `CDP_STREAM_FAILED`、额度或只读预检失败）。从未连上或根本没有可用观测时不虚构这些字段，未知不等于额度充足或回答正常。
 
-**`heartbeat` 是回答进度的网络侧快照，不是思考正文。** 字段为 `phase`、`stream_active`、`sse_bytes`，观测到活动后才有 `idle_ms`：
+**`heartbeat` 是只读进度快照，不是思考正文。** 网络侧字段为 `phase`、`stream_active`、`sse_bytes`，观测到活动后才有 `idle_ms`；另有可选的思考区计数 `thinking_bytes`、`thinking_idle_ms`，只有本轮真的采样到思考区时才出现：
 
 | `phase` | 含义 |
 |---|---|
@@ -113,13 +113,21 @@ chrome.exe --incognito \
 | `network-error` | 本轮回答流出现非主动取消的传输失败；之后仍给页面短暂宽限读取正式错误气泡，页面错误码优先 |
 | `unknown` | 当前没有足够信号判定 |
 
-`stream_active` 表示是否仍有本轮的 `console4Json` 回答流在 CDP 中在途；`sse_bytes` 只累计该回答流经 `Network.dataReceived` 观测到的字节（含协议/编码开销，不是可见正文字符数，也不是 token 数）；`idle_ms` 是距最近一次该流响应/数据/结束事件的毫秒数。它只读网络事件与已有可见正文长度，不读取、返回或写入折叠区里的灰色思考文本。后台收集期间约每秒刷新一次进度与额度，值都是最近一次上报的 snapshot，存在采样间隔和 CDP 事件延迟。
+`stream_active` 表示是否仍有本轮的 `console4Json` 回答流在 CDP 中在途；`sse_bytes` 只累计该回答流经 `Network.dataReceived` 观测到的字节（含协议/编码开销，不是可见正文字符数，也不是 token 数）；`idle_ms` 是距最近一次该流响应/数据/结束事件的毫秒数。这些网络字段只是传输遥测，**不能证明模型思考在前进**。只有 `network-error` 表示观测到非主动取消的传输失败。
 
-示例（仅示意字段形状，不是实测数值）：
+**思考区字节数（`thinking_bytes` / `thinking_idle_ms`）。** 强制深度思考时，页面在最终正文出现前会先在折叠的思考区逐步渲染文字，而网络层可能只剩保活或其它数据。为了区分“还在产出思考”与“网络在动但思考已停”，`readAnswer()` 在最后一个回答气泡的 `.ant-accordion-group` 内只读量取思考区文本的 UTF-8 字节数（页面内用 `TextEncoder` 计算，一个中文字符通常算 3 字节，空串为 0）；页内就把它收敛成整数，只把 `thinkingObserved`、`thinkingBytes` 交回 Node。桥接不保存、不输出思考正文，不把它发给模型或写入快照、日志；工具输出只有下面两个数字：
+
+- `thinking_bytes`：**本轮截至最近一次采样观测到的最大字节数**，单调不回退。之后页面折叠、重排或折叠区缩短不会降低已上报值。只在采样到思考区时出现；它不是 token 数、原始隐藏推理字节数、用量或计费口径，也可能包含思考区里的占位渲染，且受约 0.7 秒 DOM 轮询、页面渲染批次和后台约 1 秒上报频率影响。持续出现更大的值，才表示页面上仍有新的思考字节产出。
+- `thinking_idle_ms`：距 `thinking_bytes` 上次增长经过的毫秒数。首次采样到 0 或非零计数后，只有出现新峰值才把计时归零；同一个值反复被采样不算增长。它只与 `thinking_bytes` 成对出现；没有该字段表示尚未采样到，**不能当成 0 字节，也不能当成已停滞**。它只量页面思考区的观测静默，不等于平台内部推理已停止：可能有尚未渲染的缓冲、工具等待或内部工作。
+
+后台收集期间约每秒刷新一次进度与额度，值都是最近一次上报的 snapshot，存在采样间隔和 CDP 事件延迟。
+
+示例（仅示意字段形状，含可选的思考计数）：
 
 ```json
 { "ok": true, "status": "generating", "job_id": "qwen-…",
-  "heartbeat": { "phase": "awaiting-output", "stream_active": true, "sse_bytes": 512, "idle_ms": 35 },
+  "heartbeat": { "phase": "awaiting-output", "stream_active": true, "sse_bytes": 95789, "idle_ms": 25,
+                 "thinking_bytes": 310, "thinking_idle_ms": 497 },
   "quota": { "used": 7, "limit": 10, "remaining": 3, "exhausted": false, "source": "page_network" } }
 ```
 
@@ -144,7 +152,9 @@ chrome.exe --incognito \
 
 ## 代码化失败与不自动重试
 
-`error_code` 既可能是平台页面 bubble 的正式错误（如 `SSE_TRANSPORT`，并带 `request_id`），也可能是插件在提交前检查或网络层确认的专属代码。插件专属代码不会伪装成平台错误；`error_code` 会原样映射到工具结果和 `raw`，渲染包含错误码、真实额度和相应建议。
+`error_code` 既可能是平台页面 bubble 的外层错误码（如 `SSE_TRANSPORT` 或 `10042000`，并带外层 `request_id`），也可能是插件在提交前检查或网络层确认的专属代码。插件专属代码不会伪装成平台错误；`error_code` 会原样映射到工具结果和 `raw`，渲染包含错误码、真实额度和相应建议。
+
+平台错误页面的「错误详情」是另一层信息：`error_detail` 保留面板原文（常见为 `{"code":"DataInspectionFailed","message":...,"request_id":...}` 这样的内层 JSON）。它只来自错误气泡，不从正常回答或隐藏思考中提取。外层 `error_code` / `request_id` 与内层 `code` / `request_id` 可能不同（例如外层是 `10042000` 与外层 RequestId，内层是 `DataInspectionFailed` 与内层 request_id），工具分别原样保留，不用内层覆盖外层；`error` 文本另起一行附上详情，方便直接看到根因。
 
 | `error_code` | 含义与边界 |
 |---|---|
@@ -212,9 +222,19 @@ chrome.exe --incognito \
 
 > 给调用模型的指导：`interrupt_job_id` 是一次**显式的最后手段**，不是自动 watchdog。插件不会因为等了几分钟就自行点停止。
 
-**先分清深度思考与卡死。** 每轮都强制开启深度思考，`thinking_budget` 默认 16384。模型可能在隐藏思考里工作很久，页面上一个字都还没有：`partial_chars=0`、`phase="awaiting-output"` 本身不等于卡死。`generating` 结果里的只读心跳提供判据：`stream_active=true` 且 `idle_ms` 很小或 `sse_bytes` 仍在增长，说明传输层仍有活动，可能仍在隐藏思考或服务端缓冲；通常应继续用同一个 `job_id` 续取，或先做不依赖这段回答的工作。但传输活动不等于思路在前进：字节增长不能证明模型没有卡在重复推理里。只有 `network-error` 表示观测到非主动取消的传输失败；它也不等于可以用「继续」无缝接上。
+**先分清深度思考与卡死。** 每轮都强制开启深度思考，`thinking_budget` 默认 16384。模型可能在隐藏思考里工作很久，页面上一个字都没有最终正文：`partial_chars=0`、`phase="awaiting-output"` 本身不等于卡死。`generating` 结果里的只读心跳现在同时给出传输遥测和思考区计数，判断进展以下面的观测为准：
 
-**何时才中断。** 最典型的需求正是：页面还停在深度思考、一个字正文也没出来，看起来已不再前进，再等没有意义。是否停滞不能只按固定分钟数或流量判断；应在同一任务反复续取后仍看不到实质进展，并由调用方判断继续等待已不值得（例如已超出任务可接受的范围，或需要止损重来），或明确不再需要这轮输出时，才调用：
+- **首选 `thinking_bytes` 的增长。** 对同一个 `job_id` 反复续取，若 `thinking_bytes` 持续增大，说明页面的思考区还在产出新文本；应继续等原任务，不要发「继续」覆盖它，也不要仅因等待久或网络静默就中断。若心跳里没有 `thinking_bytes` / `thinking_idle_ms`（内部采样标记也不对外暴露），只能说明本插件尚未测到，不能当作 0 或停滞。
+- **`sse_bytes`、`idle_ms` 只描述整条传输，不能单独当思路进展。** SSE 可能继续收到保活、协议数据或尚未渲染成思考文字的内部数据；实测出现过思考字节冻结数秒而 SSE 继续增长（见下文真机短测）。`stream_active=true`、网络活动密集或 `idle_ms` 很小，既不能证明在思考，也不能证明卡死。只有 `network-error` 明确表示观测到非主动取消的传输失败；它也不等于可以用「继续」无缝接上。
+- **`partial_chars` 只数最终可见正文。** `awaiting-output` 或 `finalizing` 时它仍可能是 0，而思考字节已经在增长；反过来，进入 `writing` 后最终正文开始流出、`partial_chars` 持续增大时，思考区可能已停止增长。后者是正常阶段切换，**不要仅因 `thinking_bytes` 冻结而中断仍在输出正文的任务**。
+
+**何时先停止、何时才发「继续」。** 纯思考阶段可能持续很久，几十秒甚至数分钟都未必异常；几秒内计数不变也可能只是思考文本按批渲染的短暂间歇。可操作的停滞信号是：任务仍在运行，仍处 `awaiting-output`、没有可见最终正文（`partial_chars=0`），并且用同一个 `job_id` 连续多次续取后，`thinking_bytes` **长时间没有出现新峰值**，同时 `thinking_idle_ms` 随实际经过的秒数持续增大。此时说明页面上的思考输出很可能已僵住，而不是刚刚停顿。插件没有硬编码分钟阈值或自动 watchdog；由调用方结合该任务的耗时、剩余预算和继续等待的价值判断“长时间”是否已到（例如超出可接受范围，或需要止损重来）。确认要放弃这一轮时才调用：
+
+```json
+{ "interrupt_job_id": "qwen-…" }
+```
+
+**先停止僵住的当前轮，再考虑继续。** 原任务还在运行时不要直接发 `prompt:"继续"`；那会另起新消息而不是唤醒同一轮，工具也会用未完成任务保护挡回。中断成功后读返回的 `continuation`：普通常驻会话且停止时零可见正文会得到 `session_continue_no_visible`，这时才可按下文对它发**一次**有损的 `qwen_ai_chat({ prompt: "继续", session: "continue", timeout_ms: 300000 })` 尝试唤醒；它不保证续上隐藏推理或成功，不能把返回内容冒充完整原回答。若中断返回 `INTERRUPT_FAILED` / `INTERRUPT_NOT_ACTIVE`，原任务没有被标成停止，仍用原 `job_id` 续取，不要发「继续」；若停止途中它自然完成，则保留 `completed` 结果。隔离访客零正文不能同会话续写，改用 `fresh` 带原要求重提或接手。正文已开始输出且 `partial_chars` 在增长时，不在此列，不要中断。
 
 ```json
 { "interrupt_job_id": "qwen-…" }
@@ -249,9 +269,9 @@ chrome.exe --incognito \
 
 1. 先保留 `partial_output` 作为**前半段**，确认 `status:"interrupted"`。不要用旧 `job_id` 反复等待它变成 `completed`：它已是终态，续取只会返回同一份 `interrupted` 缓存。
 2. 先看 `continuation`：只有 `"session_continue"`（普通常驻会话、确有可见正文）才是原会话续写的适用情形。若要 Qwen 顺着已显示的部分写，另发一次新调用：`qwen_ai_chat({ prompt: "继续", session: "continue", timeout_ms: 300000 })`。原来的运行中任务已经结束，所以这次新 `prompt` 不再被挡住；`session:"continue"` 让插件沿用同一个健康页面会话，不刷新也不切到新会话。这种情形不要用 `session:"fresh"` 或 `new_visitor:true`，那会另起没有这段前文的会话。中止失败（`INTERRUPT_FAILED` 等）时原任务仍占用执行位，此时不能发「继续」，要继续续取原任务。
-3. 这次新调用是一次**全新的生成轮次**，有自己的 `timeout_ms` 预算和新的 `job_id`；它也可能先返回 `generating`，继续轮询这个新 `job_id` 即可。深思考仍被强制开启，新轮次可能再次先思考很久；中断并不改变思考预算或页面设置。
+3. 这次新调用是一次**全新的生成轮次**，有自己的 `timeout_ms` 预算和新的 `job_id`；它也可能先返回 `generating`，继续轮询这个新 `job_id` 即可。深思考仍被强制开启，新轮次可能再次先思考很久；中断并不改变思考预算或页面设置。新轮次自己的 `thinking_bytes`、`thinking_idle_ms` 从本轮重新采样，不能把上一轮峰值或静默时长当作它的进展。
 4. 新轮次 `completed` 的 `answer` **只是续写出来的尾巴**，不是原回答全文，里面不会自动包含前文。插件也不会自动拼接两份文本。必须自己把 `interrupted.partial_output` 当前缀，把续写 `answer` 接在后面，并核对：接缝是否重复或漏字、是否重述已写内容、代码块/列表/公式是否闭合、语气与结论是否连贯。若接不上，不要把两段硬拼或把续写段单独冒充原答案。**2026-12-27 实机发现「继续」可能越过可见断点**：页面可见正文只到第 9 项，同会话发「继续」却从第 201 项写到第 300 项，第 10–200 项从未显示；平台似乎按其内部已推进但未显示给页面的进度续写，不能假定一定紧接 `partial_output` 的末尾。发现缺口时，可先在同一会话再发一条具体纠正指令，明确写出可见正文停在何处、缺少哪些编号/段落、不要重复已有部分也不要越过缺口，只补缺失区间，再把结果与可见前缀核对；也可带原要求、已保留前缀和明确续写指令用 `fresh` 重来，或由主模型接手。未经实际编译、运行或核对，不能声称拼出的代码可编译或结果完整。
-5. **隐藏思考阶段停止后的有损唤醒（`session_continue_no_visible`）**：此时是普通常驻会话、`partial_chars:0`、没有 `partial_output`，但仍可调用一次 `qwen_ai_chat({ prompt: "继续", session: "continue", timeout_ms: 300000 })`，让平台基于它自己可能保留的内部进度继续。它可能接着写出内容，也可能仍为空、重复、从半句中间开始或跳过看不见的推理；即使非空也不能验证它是否紧接被停下的思路，不能声称“恢复了全部思考”，更不能单独当完整原回答。优先把它当有损补救；需要可靠交付时用 `fresh` 带原要求、文件和已知上下文重提，或由主模型接手。连续无有效内容时不要反复 interrupt+继续。
+5. **隐藏思考阶段停止后的有损唤醒（`session_continue_no_visible`）**：通常在上文信号出现时使用——反复续取可见正文仍为 0、`thinking_bytes` 长期无新峰值且 `thinking_idle_ms` 持续增大，先 `interrupt_job_id` 止损。此时是普通常驻会话、`partial_chars:0`、没有 `partial_output`，但仍可调用一次 `qwen_ai_chat({ prompt: "继续", session: "continue", timeout_ms: 300000 })`，让平台基于它自己可能保留的内部进度继续。它可能接着写出内容，也可能仍为空、重复、从半句中间开始或跳过看不见的推理；即使非空也不能验证它是否紧接被停下的思路，不能声称“恢复了全部思考”，更不能单独当完整原回答。优先把它当有损补救；需要可靠交付时用 `fresh` 带原要求、文件和已知上下文重提，或由主模型接手。连续无有效内容时不要反复 interrupt+继续。
 6. 「继续」依赖同页面会话里被中断的那轮上下文。有可见正文时它也可能收到客套确认、重述或另起思路，所以续写结果必须审阅。中断和续写都是新的平台交互，可能已经消耗原轮次和续写轮次的访客额度，插件不保证退回额度。
 7. **`new_visitor:true` 的一次性隔离任务不同**：它运行在临时隔离访客上下文里，停止并回收收集进程后该上下文被释放，返回 `continuation:"fresh_with_partial"`，不提供 `session_continue`。不能紧接着发 `session:"continue"` 的「继续」——它接不到已经释放的原隔离对话。改用 `session:"fresh"`（需要新的无痕额度隔离时再带 `new_visitor:true`）重新提问：prompt 带原任务要求、必要资料，并把 `interrupted.partial_output` 作为已写前缀交给它，明确要求只从断点往下写、不重复已有部分。返回的仍是新上下文里的一段续写，必须与 `partial_output` 拼接并核对。
 
@@ -272,22 +292,62 @@ chrome.exe --incognito \
 >
 > **零可见正文的隐藏思考停滞场景尚未单独做实机验收。** 上述两次实测都是在可见正文已经出现后才停止；`session_continue_no_visible` 的有损唤醒路径是根据实机观察到的“平台内部进度可能领先于可见 DOM”设计的应急出口，自动测试验证了字段、提示、任务放行与恢复分流，但不能证明平台在零可见输出停止后一定保留隐藏进度。
 
+>
+> **思考字节遥测的真机短测（2026-12-27，只读计数）。** 为验证折叠的思考区在真实页面确实可计数，在独立临时 `profileDir`/`saveDir` 与独立端口 9457 上，经真实 `tools/chat.mjs --stdin-stream-json` 子进程（`newVisitor:true`、`thinkingBudget:16384`、`timeoutMs:1500`）提交一道普通算术题：“请计算 987654321 × 123456789 的精确乘积，并用另一种方法验算。只给最终数值和简短验算步骤。”共享的 9336 页面未参与。验证脚本只输出白名单数值字段，不打印、不另行落盘任何思考正文；测试结束专用 Chrome 已退出，包含最终可见答案快照在内的临时目录已清理。
+>
+> | 读数位置（任务自身 `seconds`） | 真实观测 |
+> |---|---|
+> | 16.52s 第一条 `generating` | 页面准备等耗时在该计时内；`phase:"awaiting-output"`、`partialChars:0`、`thinkingBytes:3`、`thinkingIdleMs:1405`、`sseBytes:12`。最终正文仍未出现时，思考区已可观测。 |
+> | 16.52–48.54s，`awaiting-output` 且可见正文始终为 0 | `thinkingBytes` 从 3 → 250（19.52s）→ 310 → 612 → … → 1787 → 1984 → … → 3100（37.53s）→ 3746（42.54s）→ 4786（48.54s），总体随真实时间阶梯式增长；全部 40 条进度快照都带计数，且从未下降。 |
+> | 38.53–41.54s 的短暂平台 | `thinkingBytes` 四次保持 3100，`thinkingIdleMs` 从 1659 增到 4662；同期 `sseBytes` 却从 1,452,918 增到 1,746,831（`streamActive:true`，网络 `idleMs` 仅个位数到百余毫秒）。到 42.54s 计数升到 3746、`thinkingIdleMs` 重置为 44ms。**传输一直活跃，但这 4 秒内思考区没有新字节。** |
+> | 48.54s 之后到最后一条进度快照 | 计数到达 4786 后保持；49.54→52.54s，`thinkingIdleMs` 从 1432 增到 4433，SSE 仍从 2,661,599 增到 2,971,634。53.56s 转为 `phase:"finalizing"`、`streamActive:false`、可见正文仍 0；54.55s 起 `partialChars:467` 而 `thinkingBytes` 仍 4786，显示最终正文不会混入这项计数。任务随后正常完成：`ok:true`、`status:"completed"`、`seconds:56.55`、`saved_chars:467`。 |
+>
+> 这次短测确认了真实页面上的思考区计数、页面内 UTF-8 编码取整、峰值单调累计及 `thinking_idle_ms` 随停滞增长/随新峰值归零都实际工作，也直接证明 `sse_bytes` 增长不能代替思考进展。它没有制造一次真正的长时间停滞：上面约 4 秒的平台随后自行恢复，不能据此把短暂不增长当卡死；本次也没有用思考字节判据实机执行 `interrupt_job_id` 后的「继续」，该路径的字段、分流与指导仍由离线测试覆盖，真实平台是否保留隐藏进度仍是下文的未验证项。
 
 
-### 页面错误立即上报（SSE_TRANSPORT 等）
 
-Qwen 在 SSE 传输中断时会在回答 bubble 里显示普通文字（没有 `.x-markdown` 正文），例如：
+### 页面错误立即上报（SSE_TRANSPORT、10042000 等）：外层错误码 + 完整错误详情
+
+Qwen 在回答 bubble 里用普通文字显示错误，而不是正常回答的 `.x-markdown` 正文。例如：
 
     网络连接中断，请检查网络后重试。
     错误码：SSE_TRANSPORT
     RequestId：aa2eeb17-82ad-4ccf-bf2c-dbc0753492c6
 
-旧实现只找 markdown 正文，读不到任何文字，会一直等到总超时再抛通用的“没有给出回答”。现在 `readAnswer()` 会额外收集 bubble 中 markdown 之外的纯文本诊断（只在不含 markdown 的文本节点里找，避免把正常回答里讨论的“错误码”误判），`parsePageError()` 提取 `code` / `requestId` / `message`。`waitAnswer()` 一发现这种错误 bubble 就立即抛出：
+有的平台错误还带一个可展开/收起的「错误详情」面板。实际观察到（2026-12-27，只读检查共享页面当时已经显示的错误气泡，没有提交问题）的后端内容：
 
-    Error: 千问 AI 平台生成失败：网络连接中断，请检查网络后重试。（错误码：SSE_TRANSPORT，RequestId：aa2eeb17-...）
+    抱歉，我无法回答这个问题
+    错误码：10042000
+    RequestId：15d2f9d0-68ca-478f-bdb4-7de8645496b5
+    收起错误详情
+    {"code":"DataInspectionFailed","message":"<400> InternalError.Algo.DataInspectionFailed: Output data may contain inappropriate content.","request_id":"7794b876-74f6-40f8-929a-1b8dd224fff2"}
 
-即使已经流出了一部分正文也按失败上报，不把半截内容当完整答案；`qwen_ai_chat` 返回 `ok:false` 和这条真实错误，定位时可以直接拿 RequestId 查平台侧日志。错误前已经写出的正文不会被这条错误提示覆盖
-——生成期间它已按周期保存在磁盘快照里，失败结果会带 `saved_path` / `saved_chars`，并把已落盘正文全文直接内联在 `partial_output` 里，见下节。当前不自动重试，也不自动把半截丢给平台续写。
+这里有两层标识：外层页面错误码是 `10042000`、外层 RequestId 是 `15d2f9d0-68ca-478f-bdb4-7de8645496b5`；红色详情框里的 JSON 则是 `code:"DataInspectionFailed"`、`request_id:"7794b876-74f6-40f8-929a-1b8dd224fff2"` 和具体后端说明。它们不是同一个值，不能互相替代。
+
+`readAnswer()` 会在不进入 `.ant-accordion-group` 思考区的情况下，用 `TreeWalker` 收集 bubble 中 markdown 之外的诊断文本节点（避免把正常回答里讨论的“错误码”误判）。这次只读检查时详情框是展开状态：它是独立的普通文本节点，不在 `.x-markdown` 或思考区内，所以原有 `TreeWalker` 已能把原文带出气泡，只是 `parsePageError()` 没有保留它。展开时按钮文字是「收起错误详情」，其节点布局使用 CSS grid 行高/透明度折叠；插件不点击展开按钮，也不猜测收起态一定保留节点：如果 React 页面仍挂载折叠内容（常见实现）即可读到，若页面真的不渲染或清空节点，就没有不存在的文本可返回。解析器从「收起/展开/查看/隐藏/显示错误详情」等标签之后取出面板原文，作为 `errorDetail` 保留；也兼容没有按钮文字的结构化 JSON、多行格式化 JSON 与英文标签。旧解析只取 `code` / `requestId` / `message`，把后面的 JSON 丢掉了，所以工具返回只剩泛化的“抱歉，我无法回答这个问题”。现在完整保留详情，最多 8000 字符，超出会明确追加“已截断”标记而不是静默截断；没有详情的普通错误不新增空字段。
+
+`formatPageError()` 把详情原样另起一行附在错误说明后，`waitAnswer()` 一发现这种错误 bubble 就立即抛出，不等总超时、不自动重试：
+
+    Error: 千问 AI 平台生成失败：抱歉，我无法回答这个问题（错误码：10042000，RequestId：15d2f9d0-68ca-478f-bdb4-7de8645496b5）
+    错误详情：{"code":"DataInspectionFailed","message":"<400> InternalError.Algo.DataInspectionFailed: Output data may contain inappropriate content.","request_id":"7794b876-74f6-40f8-929a-1b8dd224fff2"}
+
+`tools/chat.mjs` 在失败事件里传出 `error_detail`，父进程白名单映射到 `qwen_ai_chat` 工具返回的同名字段，并随失败结果缓存、随 `job_id` 续取保留。还原上面的截图场景时，返回的核心字段是（`error` 在真实 JSON 里是包含换行的字符串）：
+
+```json
+{
+  "ok": false,
+  "status": "failed",
+  "error": "千问 AI 平台生成失败：抱歉，我无法回答这个问题（错误码：10042000，RequestId：15d2f9d0-68ca-478f-bdb4-7de8645496b5）\n错误详情：{\"code\":\"DataInspectionFailed\",\"message\":\"<400> InternalError.Algo.DataInspectionFailed: Output data may contain inappropriate content.\",\"request_id\":\"7794b876-74f6-40f8-929a-1b8dd224fff2\"}",
+  "error_code": "10042000",
+  "request_id": "15d2f9d0-68ca-478f-bdb4-7de8645496b5",
+  "error_detail": "{\"code\":\"DataInspectionFailed\",\"message\":\"<400> InternalError.Algo.DataInspectionFailed: Output data may contain inappropriate content.\",\"request_id\":\"7794b876-74f6-40f8-929a-1b8dd224fff2\"}"
+}
+```
+
+模型和调用方既能读结构化的 `error_detail`，也能直接读 `error` / render 文本里的详情；`error_code`、`request_id` 仍是页面外层值。失败渲染不论有没有保留部分正文都会显示详情，并避免在 `error` 已包含原文时重复打印。只有页面错误气泡会提供 `error_detail`：正常回答正文、隐藏思考、插件提交前拦截或普通 CDP/进程异常不会伪造该字段。
+
+即使已经流出了一部分正文也按失败上报，不把半截内容当完整答案；错误前已经写出的正文不会被这条错误提示覆盖——生成期间它已按周期保存在磁盘快照里，失败结果会带 `saved_path` / `saved_chars`，并把已落盘正文全文直接内联在 `partial_output` 里，见下节。当前不自动重试，也不自动把半截丢给平台续写。
+
 
 ## 边生成边保存：网络异常后还能取回部分输出
 
@@ -297,7 +357,7 @@ Qwen 在长回答过程中可能突然报 `SSE_TRANSPORT`（网络连接中断�
 
 - 每个任务在自己的目录里有两个文件，默认目录 `~/.dsh/qwen-ai-chat/checkpoints`（可用配置 `saveDir` 或 CLI 的 `--save-dir` 修改）。任务键形如 `job-qwen-<uuid>`；直接运行 CLI 时是 `job-manual-<pid>-<时间>`。
   - `job-….md`：最后成功保存的正文原文，UTF-8，可直接交给文件读取工具或用于续写。
-  - `job-….json`：状态元数据，含 `version`、`job_id`、`status`、`complete`、`chars`、`updated_at`、`text_file`，以及失败或主动中止时的 `error`（失败的平台错误为 `code` / `requestId` / `message` / `detail`；主动中止为说明性 `message`）。它是辅助判据，**只有 `status: "completed"` 且 `complete: true` 才代表收尾全文**。`status:"interrupted"`、`complete:false` 表示调用方主动停止，快照里只是截至停止的可见部分正文，不是完整回答；`status:"generating"` 则仍在增长。
+  - `job-….json`：状态元数据，含 `version`、`job_id`、`status`、`complete`、`chars`、`updated_at`、`text_file`，以及失败或主动中止时的 `error`（失败的平台错误为 `code` / `requestId` / `message` / `detail`，页面有错误详情时还保留 `errorDetail`；主动中止为说明性 `message`）。它是辅助判据，**只有 `status: "completed"` 且 `complete: true` 才代表收尾全文**。`status:"interrupted"`、`complete:false` 表示调用方主动停止，快照里只是截至停止的可见部分正文，不是完整回答；`status:"generating"` 则仍在增长。
 - 写入顺序是先 Markdown、后 JSON，均为同目录临时文件写完再 rename 的原子替换。Markdown 写成功即算该帧已落盘；JSON 写失败会保留警告 `save_error`，不把未写成功的帧算作已保存。
 - 正文只取最新回答 bubble 中折叠思考区之外的可见最终正文；灰色思考过程不写入。默认约每 700ms 探一次，看到非空且增长的正文就更新一次（内容没变不重复写）；极端短暂的中断可能少最后不到约一个轮询周期的尾部，快照不是逐 token 的网络抓包。
 - 生成中进度只前进不后退：更短或暂空的 DOM 瞬时快照不会抹掉已保存的更多内容。最后确认完整时，以最终全文权威覆盖为 `completed`，即使它比某个中途草稿短也会正确保存最终版本；之后的迟到错误或旧草稿不能把它降级。
@@ -328,6 +388,8 @@ Qwen 在长回答过程中可能突然报 `SSE_TRANSPORT`（网络连接中断�
   "partial_output": "错误发生前已成功落盘的 27345 字符部分正文原文（完整内联，不省略）"
 }
 ```
+
+若这次页面错误还显示了「错误详情」，同一个失败对象会再带一个 `error_detail` 字符串（面板原文，例如后端 JSON），并且 `error` 末尾也会另起一行附上 `错误详情：…`；它不是 `partial_output` 的一部分，不写入 Markdown 正文快照，只作为错误说明/元数据供定位。
 
 `saved_chars` / `partial_chars` 是错误发生前**最后成功落盘**的部分正文长度。`partial_output` 是失败结果里直接内联的已落盘正文全文：收集器失败时从快照文件读取；若失败事件只带了 `saved_path` / `saved_chars`，父进程在映射失败结果时也会从同一路径读出再内联。所以只要文件正常可读，返回对象和 render 文本都直接包含全部部分正文，不需要额外文件读取就能评审或续写；它可能停在句子、代码块或公式中间，**不是完整 `answer`，也不是上游确认截断**。若正文已写但元数据更新失败，还会带 `save_error`；此时若 Markdown 文件可读，`partial_output` 仍是磁盘上的实际正文，但仍应先核对文件；若快照缺失、不可读或只有空白，则省略 `partial_output` 而保留 `saved_path` 供回退读取；若一个字都没保存下来，则不返回 `saved_path` / `saved_chars`，仍返回真实错误。失败不会删除快照，也不会把网络错误提示写进正文文件。收集器无论因页面错误、连接异常还是其他调用异常退出，都从同一个 `try` 外的 `savedFields` 读取这组字段，不会因上报代码自身出错而退回 Node 堆栈；若收集进程在 generating 后直接崩溃、来不及发失败结果，父进程仍保留已上报的 `saved_path` / `saved_chars`（及 `save_error`），并从该文件内联 `partial_output`。
 
@@ -400,7 +462,7 @@ className 里有没有 `bg-neutral-100`。代价是页面换肤或改 Tailwind �
 npm test
 ```
 
-128 项自动测试，全部离线（不连 CDP、不向平台提交问题）：三组分别覆盖原插件契约与回归、桥接/页面优化、以及工具宿主层。原套件保留配置合并、工具注册、输入/输出 schema、文件块拼装、路径校验、端口状态、SSE 在途跟踪、停止按钮探针、正文稳定判定与等待到期返回 `generating`、原收集子进程后台续收、`job_id` 续取与结果缓存、usage 保留、误发「继续」/新 prompt 的覆盖保护、并发启动保护、显式取消、子进程崩溃/中止/UTF-8 跨块、SSE_TRANSPORT 页面错误解析，以及快照单调写入/原子替换/失败恢复/取消清理、真实子进程事件与最终失败路径、CLI 读 stdin 时序和新任务分流；还覆盖 `partial_output` 把已落盘失败正文原样内联进返回与 render（含边界标记、文件不可读/空白时省略并保留 `saved_path` 回退、父进程从 `saved_path` 读盘兜底、子进程事件透传，以及 generating 后收集进程崩溃仍保留已上报快照并内联正文）。新增覆盖：强制深度思考（旧 `autoThinking:false` 与调用方 `thinking:false` 被忽略、只有 already-on/clicked-on 才提交、unverified/no-button/error 以 `THINKING_NOT_ENABLED` 失败关闭、工具 schema/CLI 不再暴露开关）、默认 `fresh` 与显式 `continue` 的健康会话/空会话/错误气泡/忙拒绝、`newChat` 就绪判据和只读/耗尽预检、提交前再次校验空框/禁用按钮/只读/忙且不点发送、额度响应解析与页面提示校正、心跳字节/阶段/失败与主动取消区别、`CDP_STREAM_FAILED` 宽限后及时失败和页面错误优先、深度思考按钮精确复读状态、`thinkingBudget` 默认 16384/合法覆盖/非法回退、非法或写入失败不提交、工具层拒绝模型传 `thinking_budget`、CLI/stdin 范围校验、结果 `thinking_budget` 映射与渲染、结果白名单映射与渲染、`runScript` 对已交出 stage 的后续心跳/额度和最终结果更新，以及 `qwen_ai_status` 的页面健康/额度输出；还覆盖 `new_visitor` 默认关闭与工具层按次透传、只能配 `session:fresh` 且不能和续取/取消混用、提交前额度耗尽错误指向新访客上下文，以及隔离桥接关闭时释放临时浏览器上下文并关闭页面/浏览器两条连接。还覆盖自动拉起 Chrome 与 `Qwen4-Max.lnk` 一致的 `--incognito` 参数契约（含 `--app` 与普通 URL 模式）。本次新增覆盖：`interrupt_job_id` 的输入/输出 schema 与模型指导（含实测「继续」越过可见断点的警告）、成功停止后的可见正文内联与中断快照、零可见正文时普通常驻会话返回 `session_continue_no_visible` 并允许一次有损同会话唤醒、中断渲染明确没有隐藏前缀或恢复保证、隔离零正文不提供同会话路径、原收集器迟到 `completed` 被扣住且父进程纠正快照、`job.savedPath` 初始为空时从最新 `progress.savedPath` 读盘兜底、停止失败/钩子抛错/并发重复中断仍保留原任务、自然完成竞态返回 `completed` 不伪造 `interrupted`、已完成后重复请求幂等不重点击，以及中断后允许显式新发「继续」且只返回新轮次结果、互斥参数与未知任务校验；后续补充桥接 `targetId` 选项、一次性隔离访客任务保留真实 target、`continuation="fresh_with_partial"` 分流与面向 `fresh` 带前缀的渲染，以及 output schema 中 `continuation` 的三种取值与实测接缝警告。以上自动测试全部离线，不连 CDP、不向平台发送真实提问；主动中断的真实页面验收另见上文「实机验收（2026-12-27）」，下方保留历史提交记录。
+138 项自动测试，全部离线（不连 CDP、不向平台提交问题）：三组分别覆盖原插件契约与回归、桥接/页面优化、以及工具宿主层。原套件保留配置合并、工具注册、输入/输出 schema、文件块拼装、路径校验、端口状态、SSE 在途跟踪、停止按钮探针、正文稳定判定与等待到期返回 `generating`、原收集子进程后台续收、`job_id` 续取与结果缓存、usage 保留、误发「继续」/新 prompt 的覆盖保护、并发启动保护、显式取消、子进程崩溃/中止/UTF-8 跨块、SSE_TRANSPORT 页面错误解析，以及快照单调写入/原子替换/失败恢复/取消清理、真实子进程事件与最终失败路径、CLI 读 stdin 时序和新任务分流；还覆盖 `partial_output` 把已落盘失败正文原样内联进返回与 render（含边界标记、文件不可读/空白时省略并保留 `saved_path` 回退、父进程从 `saved_path` 读盘兜底、子进程事件透传，以及 generating 后收集进程崩溃仍保留已上报快照并内联正文）。新增覆盖：强制深度思考（旧 `autoThinking:false` 与调用方 `thinking:false` 被忽略、只有 already-on/clicked-on 才提交、unverified/no-button/error 以 `THINKING_NOT_ENABLED` 失败关闭、工具 schema/CLI 不再暴露开关）、默认 `fresh` 与显式 `continue` 的健康会话/空会话/错误气泡/忙拒绝、`newChat` 就绪判据和只读/耗尽预检、提交前再次校验空框/禁用按钮/只读/忙且不点发送、额度响应解析与页面提示校正、心跳字节/阶段/失败与主动取消区别、`CDP_STREAM_FAILED` 宽限后及时失败和页面错误优先、深度思考按钮精确复读状态、`thinkingBudget` 默认 16384/合法覆盖/非法回退、非法或写入失败不提交、工具层拒绝模型传 `thinking_budget`、CLI/stdin 范围校验、结果 `thinking_budget` 映射与渲染、结果白名单映射与渲染、`runScript` 对已交出 stage 的后续心跳/额度和最终结果更新，以及 `qwen_ai_status` 的页面健康/额度输出；还覆盖 `new_visitor` 默认关闭与工具层按次透传、只能配 `session:fresh` 且不能和续取/取消混用、提交前额度耗尽错误指向新访客上下文，以及隔离桥接关闭时释放临时浏览器上下文并关闭页面/浏览器两条连接。还覆盖自动拉起 Chrome 与 `Qwen4-Max.lnk` 一致的 `--incognito` 参数契约（含 `--app` 与普通 URL 模式）。本次新增覆盖：`interrupt_job_id` 的输入/输出 schema 与模型指导（含实测「继续」越过可见断点的警告）、成功停止后的可见正文内联与中断快照、零可见正文时普通常驻会话返回 `session_continue_no_visible` 并允许一次有损同会话唤醒、中断渲染明确没有隐藏前缀或恢复保证、隔离零正文不提供同会话路径、原收集器迟到 `completed` 被扣住且父进程纠正快照、`job.savedPath` 初始为空时从最新 `progress.savedPath` 读盘兜底、停止失败/钩子抛错/并发重复中断仍保留原任务、自然完成竞态返回 `completed` 不伪造 `interrupted`、已完成后重复请求幂等不重点击，以及中断后允许显式新发「继续」且只返回新轮次结果、互斥参数与未知任务校验；后续补充桥接 `targetId` 选项、一次性隔离访客任务保留真实 target、`continuation="fresh_with_partial"` 分流与面向 `fresh` 带前缀的渲染，以及 output schema 中 `continuation` 的三种取值与实测接缝警告。本次新增思考字节遥测覆盖：`readAnswer` 仅在页面内用 `TextEncoder` 计算 UTF-8 长度，只带出取整计数并丢弃夹具中的思考正文、未知字段和未观测样本；`_observeThinking`/`readHeartbeat` 的峰值单调、同值不刷新、折叠缩短不回退、采样失败不清零、`resetUsage` 新轮清空，以及 `waitAnswer` 每轮与预算到期的真实采样、停滞时 `thinkingIdleMs` 随实际时间增长；`mapHeartbeat` 白名单映射 `thinking_bytes`/`thinking_idle_ms` 并丢弃注入的思考文本，工具层 `generating` 原样保留计数、render 输出已观测字节数与未增长毫秒，以及 schema/说明明确“增长则等待、长期不增且 idle 增大则先中断再发一次继续、正文增长时不中断、字段缺失不可当停滞”。本次新增错误详情覆盖：用实际错误气泡的文本节点换行形状验证 `parsePageError` 保留 `DataInspectionFailed` 原文、外层 `error_code`/`request_id` 与内层 JSON 的 `code`/`request_id` 相互独立；无按钮、多行 JSON、超长 8000 字符显式截断与普通错误不伪造；`readAnswer`/`waitAnswer`/`formatPageError`/`normalizeCheckpointError` 在各层保留详情；`qwen_ai_chat` 失败对象及渲染（含无部分正文、有部分正文、仅映射详情三种形态）都显示原文且不重复，真实子进程事件经 `runScript` 到工具返回的端到端离线链路保留 `error_detail`。以上自动测试全部离线，不连 CDP、不向平台发送真实提问；主动中断的真实页面验收另见上文「实机验收（2026-12-27）」，下方保留历史提交记录。
 
 ### 实机提交验收（2026-12-25）
 

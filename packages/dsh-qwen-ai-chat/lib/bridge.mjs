@@ -222,10 +222,44 @@ export function parseUsageFromSse(text) {
   } catch { return null }
   return last
 }
+const MAX_ERROR_DETAIL_CHARS = 8000
+const ERROR_DETAIL_LABEL = /^(?:(?:收起|展开|查看|隐藏|显示)\s*)?错误详情$/i
+const ERROR_DETAIL_LABEL_EN = /^(?:(?:hide|show|view)\s+)?error\s+details?$/i
+
 /**
- * 从模型 bubble 的纯文本诊断里解析平台错误（例如 SSE_TRANSPORT）。
+ * 从错误 bubble 的诊断文本里取展开区的「错误详情」原文。
+ * 页面把后端 JSON（如 DataInspectionFailed）单独显示在按钮面板中；它和错误码
+ * 一样不在最终回答 markdown 里，但旧解析只取错误码/RequestId，把这段丢掉了。
+ */
+function extractErrorDetail(lines) {
+  const labelAt = lines.findIndex((x) => ERROR_DETAIL_LABEL.test(x) || ERROR_DETAIL_LABEL_EN.test(x))
+  let detail = ''
+  if (labelAt >= 0) detail = lines.slice(labelAt + 1).join('\n').trim()
+  if (!detail) {
+    // 兼容没有按钮文字、只输出结构化详情的旧页面/测试夹具。
+    for (let i = 0; i < lines.length; i++) {
+      if (!/^[\[{]/.test(lines[i])) continue
+      for (let j = i; j < Math.min(lines.length, i + 80); j++) {
+        const candidate = lines.slice(i, j + 1).join('\n').trim()
+        if (candidate.length > MAX_ERROR_DETAIL_CHARS) break
+        try {
+          const parsed = JSON.parse(candidate)
+          if (parsed && typeof parsed === 'object') return candidate
+        } catch { /* 可能还没到 JSON 末尾，继续拼下一行 */ }
+      }
+    }
+  }
+  if (!detail) return ''
+  return detail.length > MAX_ERROR_DETAIL_CHARS
+    ? `${detail.slice(0, MAX_ERROR_DETAIL_CHARS)}\n…（错误详情超过 ${MAX_ERROR_DETAIL_CHARS} 字符，已截断）`
+    : detail
+}
+
+/**
+ * 从模型 bubble 的纯文本诊断里解析平台错误（例如 SSE_TRANSPORT、10042000）。
  * 页面把这类错误渲染成圆角 bubble 里的普通文字，不出现在 .x-markdown 中。
- * 返回 { code, requestId, message } 或 null。
+ * 返回 { code, requestId, message, errorDetail? } 或 null；errorDetail 是页面
+ *「错误详情」面板原文，通常是后端返回的 JSON，与外层错误码/RequestId 可能不同。
  */
 export function parsePageError(text) {
   if (!text || typeof text !== 'string') return null
@@ -235,15 +269,17 @@ export function parsePageError(text) {
   const lines = text.split(/\r?\n/).map((x) => x.trim()).filter(Boolean)
   const codeLine = lines.findIndex((x) => /错误码|error\s*code/i.test(x))
   const before = lines.slice(0, Math.max(0, codeLine)).filter((x) => !/^Qwen4-Max$/i.test(x))
-  return { code: code[1], requestId: rid ? rid[1] : '', message: before[before.length - 1] || '' }
+  const detail = extractErrorDetail(lines)
+  return { code: code[1], requestId: rid ? rid[1] : '', message: before[before.length - 1] || '', ...(detail ? { errorDetail: detail } : {}) }
 }
 
-/** 把页面错误拼成一条能直接给调用方定位问题的错误信息。 */
+/** 把页面错误拼成一条能直接给调用方定位问题的错误信息；有详情时原样附在下一行。 */
 export function formatPageError(pageError) {
   const message = pageError?.message || '页面报告生成失败'
   const bits = [`错误码：${pageError.code}`]
   if (pageError.requestId) bits.push(`RequestId：${pageError.requestId}`)
-  return `千问 AI 平台生成失败：${message}（${bits.join('，')}）`
+  const detail = typeof pageError?.errorDetail === 'string' ? pageError.errorDetail.trim() : ''
+  return `千问 AI 平台生成失败：${message}（${bits.join('，')}）${detail ? `\n错误详情：${detail}` : ''}`
 }
 
 /** 代码化错误：让子进程→父进程→工具输出都能保留可判定的原因，而不是只能匹配中文文案。 */
@@ -344,6 +380,10 @@ export class QwenAiBridge {
     this._answerStartedAt = 0
     this._lastStreamFailure = null
     this._submittedAt = 0
+    /** 本轮思考区只取 UTF-8 字节计数：最大观测值、最近一次增长时刻；不保存任何思考正文。 */
+    this._thinkingPeakBytes = 0
+    this._thinkingChangedAt = 0
+    this._thinkingObserved = false
   }
 
   static defaultProfileDir() {
@@ -567,10 +607,25 @@ export class QwenAiBridge {
     return Number.isFinite(Number(rem)) && Number(rem) <= 0
   }
 
-  /** 轻量心跳：只暴露阶段、字节数和静默时长，不读取或保存隐藏思考内容。 */
+  /** 记录页面内算好的思考区字节计数；sample 只有整数，没有思考文本。 */
+  _observeThinking(sample, now = Date.now()) {
+    if (!sample || sample.thinkingObserved !== true) return
+    const raw = Number(sample.thinkingBytes)
+    if (!Number.isFinite(raw) || raw < 0) return
+    const bytes = Math.floor(raw)
+    this._thinkingObserved = true
+    if (!this._thinkingChangedAt) this._thinkingChangedAt = now
+    if (bytes > this._thinkingPeakBytes) {
+      this._thinkingPeakBytes = bytes
+      this._thinkingChangedAt = now
+    }
+  }
+
+  /** 轻量心跳：阶段、传输字节/静默时长，以及思考区观测字节/停滞时长；不包含或保存思考正文。 */
   readHeartbeat({ visibleChars = 0, now = Date.now() } = {}) {
     const active = this.isStreamActive()
     const idleMs = this._lastNetActivityAt ? Math.max(0, now - this._lastNetActivityAt) : null
+    const thinkingIdleMs = this._thinkingObserved && this._thinkingChangedAt ? Math.max(0, now - this._thinkingChangedAt) : null
     let phase = 'unknown'
     if (this._lastStreamFailure && !active) phase = 'network-error'
     else if (active) phase = visibleChars > 0 ? 'writing' : 'awaiting-output'
@@ -582,6 +637,7 @@ export class QwenAiBridge {
       streamActive: active,
       sseBytes: Math.max(0, this._answerBytes || 0),
       ...(idleMs === null ? {} : { idleMs }),
+      ...(thinkingIdleMs === null ? {} : { thinkingBytes: Math.max(0, this._thinkingPeakBytes || 0), thinkingIdleMs }),
       ...(this._lastNetActivityAt ? { lastActivityAt: this._lastNetActivityAt } : {}),
     }
   }
@@ -608,6 +664,9 @@ export class QwenAiBridge {
     this._answerStartedAt = 0
     this._lastStreamFailure = null
     this._submittedAt = 0
+    this._thinkingPeakBytes = 0
+    this._thinkingChangedAt = Date.now()
+    this._thinkingObserved = false
     // 访客额度不随单轮 usage 清零：它属于整个访客身份，且可能在提交前就已捕获。
   }
 
@@ -1063,10 +1122,19 @@ export class QwenAiBridge {
           const piece = (node.nodeValue || '').trim()
           if (piece) parts.push(piece)
         }
-        return parts.join('\\n').slice(0, 2000)
+        return parts.join('\\n').slice(0, 12000)
       }
       const last = bs[bs.length - 1]
-      return JSON.stringify({ count: bs.length, text: body(last), diagnostic: diagnostic(last) })
+      // 思考区只在页面内量 UTF-8 长度，返回给 Node 的只有整数，不把正文传出或写入任何日志。
+      const thinkingGroups = last.querySelectorAll('.ant-accordion-group')
+      let thinkingBytes = 0
+      if (thinkingGroups.length) {
+        const encoder = new TextEncoder()
+        for (const el of last.querySelectorAll('.ant-accordion-group .x-markdown, .ant-accordion-group .ant-markdown')) {
+          thinkingBytes += encoder.encode(el.innerText || '').length
+        }
+      }
+      return JSON.stringify({ count: bs.length, text: body(last), diagnostic: diagnostic(last), thinkingObserved: thinkingGroups.length > 0, thinkingBytes })
     })()`).catch(() => null)
     if (!raw) return { count: 0, text: '' }
     let snapshot
@@ -1075,6 +1143,7 @@ export class QwenAiBridge {
     return {
       count: snapshot.count,
       text: snapshot.text || '',
+      ...(snapshot.thinkingObserved === true && Number.isFinite(Number(snapshot.thinkingBytes)) ? { thinkingObserved: true, thinkingBytes: Math.max(0, Math.floor(Number(snapshot.thinkingBytes))) } : {}),
       ...(pageError ? { error: pageError } : {}),
     }
   }
@@ -1126,7 +1195,9 @@ export class QwenAiBridge {
     let stableSince = 0
     while (Date.now() - started < budget) {
       await sleep(pollMs)
-      const { count, text, error: pageError } = await this.readAnswer()
+      const answerSnapshot = await this.readAnswer()
+      this._observeThinking(answerSnapshot)
+      const { count, text, error: pageError } = answerSnapshot
       // 先落盘这一轮看到的正文，再处理错误：即使页面随后把正文替换成错误提示，快照也已在磁盘。
       if (checkpoint && count > baselineCount && text) checkpoint.update(text)
       if (pageError && count > baselineCount) throw pageFailure(pageError, checkpoint)
@@ -1161,6 +1232,7 @@ export class QwenAiBridge {
 
     // 预算到期：再取一次快照，不能把“仍在生成”当成失败或截断。
     const final = await this.readAnswer()
+    this._observeThinking(final)
     if (checkpoint && final.count > baselineCount && final.text) checkpoint.update(final.text)
     if (final.error && final.count > baselineCount) throw pageFailure(final.error, checkpoint)
     const partialText = final.count > baselineCount && final.text ? final.text : lastText
@@ -1322,6 +1394,7 @@ export class QwenAiBridge {
     for (;;) {
       if (signal?.aborted) throw new Error('调用被取消')
       const now = await this.readAnswer().catch(() => null)
+      this._observeThinking(now)
       // poll 是页面还在、但原收集进程已经丢失时的只读恢复；同样先落盘再处理错误。
       if (checkpoint && now?.text) checkpoint.update(now.text)
       if (now?.error) throw pageFailure(now.error, checkpoint)
@@ -1338,6 +1411,7 @@ export class QwenAiBridge {
         // 正常情况下只会累积出一条回答。万一期间页面被外部推进到下一轮、出现了多个
         // 文本 bubble，就不能把旧 lastText 当成这一轮的完整结果，只能报仍在继续。
         const whole = await this.readAnswer().catch(() => null)
+        this._observeThinking(whole)
         if (whole && (whole.count <= 1 || whole.text === ready)) ready = whole.text || ''
         else ready = ''
         if (ready && Date.now() - lastActivity >= settleMs) {

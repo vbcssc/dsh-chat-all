@@ -10,6 +10,7 @@ import { apply, resolveConfig, runScript } from '../lib/index.js'
 
 const HERE = path.dirname(fileURLToPath(import.meta.url))
 const CHAT = path.join(HERE, '..', 'tools', 'chat.mjs')
+const COLLECTOR_FIXTURE = path.join(HERE, 'fixtures', 'fake-collector.mjs')
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms))
 
 function fakeCtx() {
@@ -64,6 +65,10 @@ test('工具 schema 声明 session/new_visitor、heartbeat/quota；thinking 不�
   assert.equal(p.thinking_budget.type, 'number')
   assert.equal(p.heartbeat.type, 'object')
   assert.ok(p.heartbeat.properties.phase.enum.includes('awaiting-output'))
+  assert.equal(p.heartbeat.properties.thinking_bytes.type, 'number')
+  assert.equal(p.heartbeat.properties.thinking_idle_ms.type, 'number')
+  assert.match(p.heartbeat.properties.thinking_bytes.description, /最大 UTF-8 字节数.*单调不回退.*长时间不增长.*发一次「继续」/s)
+  assert.match(p.heartbeat.properties.thinking_idle_ms.description, /距 thinking_bytes 上次增长.*长时间不增长.*思考停滞/s)
   assert.equal(p.quota.type, 'object')
   for (const k of ['used', 'limit', 'remaining', 'exhausted', 'source']) assert.ok(p.quota.properties[k], 'quota缺字段 ' + k)
   assert.equal(chat.parameters.properties.thinking, undefined, '模型不能再选择思考模式')
@@ -92,7 +97,12 @@ test('工具说明讲清默认 fresh、显式 continue、每次强制深度思�
   assert.match(desc, /VISITOR_QUOTA_EXHAUSTED/)
   assert.match(desc, /不要在这个已耗尽的访客上下文里继续重试/)
   assert.match(desc, /awaiting-output.*深度思考/s)
-  assert.match(desc, /不含隐藏思考文本/)
+  assert.match(desc, /不含思考正文/)
+  assert.match(desc, /thinking_bytes 是本轮在页面思考区只读采样到的最大 UTF-8 字节数.*只有计数.*thinking_idle_ms 是该计数距上次增长/s)
+  assert.match(desc, /thinking_bytes 持续增大，说明思考文本仍在产出，应继续等待，不要发「继续」也不要中断/s)
+  assert.match(desc, /sse_bytes、idle_ms 只表示整条回答流的传输活动.*传输在动不等于思路在前进/s)
+  assert.match(desc, /thinking_bytes 长时间没有增长、thinking_idle_ms 随实际经过时间不断增大.*停滞.*先用 qwen_ai_chat\(\{ interrupt_job_id: "<job_id>" \}\).*停止僵住的当前轮.*发.*继续/s)
+  assert.match(desc, /两者无法采样时都不出现，不能把缺失当成 0 或停滞/)
 })
 
 test('额度耗尽描述写明下一步：用 new_visitor:true 新开隔离访客上下文继续，不重试旧上下文、不把它说成旧访客恢复', () => {
@@ -229,18 +239,21 @@ test('工具层拒绝已移除的 thinking 参数、非法 session 及与 job_id
 test('generating 输出与渲染带心跳/额度：等待首段正文不被误称为已产出，剩余<=5提示省用', async () => {
   const c = makeCollector('generating')
   c.extra = {
-    heartbeat: { phase: 'awaiting-output', streamActive: true, sseBytes: 512, idleMs: 120, hiddenThinking: 'must not leak' },
+    heartbeat: { phase: 'awaiting-output', streamActive: true, sseBytes: 512, idleMs: 120, thinkingBytes: 1024, thinkingIdleMs: 68000, hiddenThinking: 'must not leak', thoughtText: '绝不能泄漏的思考正文' },
     quota: { used: 16, limit: 20, remaining: 4, exhausted: false, source: 'page_network', capturedAt: 123 },
   }
   const chat = makeHost(c)
   const r = await chat.execute({ prompt: '一个很长的代码任务' }, {})
   assert.equal(r.ok, true)
   assert.equal(r.status, 'generating')
-  assert.deepEqual(r.heartbeat, { phase: 'awaiting-output', stream_active: true, sse_bytes: 512, idle_ms: 120 })
+  assert.deepEqual(r.heartbeat, { phase: 'awaiting-output', stream_active: true, sse_bytes: 512, idle_ms: 120, thinking_bytes: 1024, thinking_idle_ms: 68000 })
+  assert.doesNotMatch(JSON.stringify(r), /must not leak|绝不能泄漏/)
   assert.deepEqual(r.quota, { used: 16, limit: 20, remaining: 4, exhausted: false, source: 'page_network' })
   assert.equal('answer' in r, false)
   const txt = chat.output.render({}, r)[0].text
-  assert.match(txt, /心跳：等待首段正文（可能正在深度思考或服务端缓冲） · 回答流在途 · SSE 已收 512 字节 · 距最近网络活动 120 ms/)
+  assert.match(txt, /心跳：等待首段正文（可能正在深度思考或服务端缓冲） · 回答流在途 · SSE 已收 512 字节 · 距最近网络活动 120 ms · 已观测思考区 1024 字节 · 思考字节已 68000 ms 未增长/)
+  assert.match(txt, /thinking_bytes：续取时它持续增大＝思考仍在产出，继续等待即可/)
+  assert.match(txt, /thinking_bytes 长时间不增长、thinking_idle_ms 持续增大，说明思考输出已停滞.*interrupt_job_id: "qwen-/s)
   assert.match(txt, /访客额度剩 4 次（已用 16 \/ 20）——次数已不多，避免无谓重试/)
   assert.match(txt, /这不是输出截断，也不是失败/)
   assert.doesNotMatch(txt, /must not leak/)
@@ -279,6 +292,55 @@ test('失败输出保留插件专属 error_code、真实额度和建议；额度
   assert.doesNotMatch(txt2, /本次未提交问题/)
 })
 
+
+test('失败输出映射页面 error_detail 原文：error 附带详情、外层错误码/RequestId 不覆盖，渲染两种分支都显示且不重复', async () => {
+  const detail = '{"code":"DataInspectionFailed","message":"<400> InternalError.Algo.DataInspectionFailed: Output data may contain inappropriate content.","request_id":"7794b876-74f6-40f8-929a-1b8dd224fff2"}'
+  const outer = '15d2f9d0-68ca-478f-bdb4-7de8645496b5'
+  const formatted = '千问 AI 平台生成失败：抱歉，我无法回答这个问题（错误码：10042000，RequestId：' + outer + '）\n错误详情：' + detail
+  const c = makeCollector('failed')
+  c.raw = (payload) => ({ type: 'result', jobId: payload.jobId, ok: false, status: 'failed', error: formatted, error_code: '10042000', request_id: outer, error_detail: detail, ignored_error_detail: 'drop me' })
+  const chat = makeHost(c)
+  const r = await chat.execute({ prompt: '请评审附件' }, {})
+  assert.equal(r.ok, false)
+  assert.equal(r.error, formatted)
+  assert.equal(r.error_code, '10042000', '外层错误码不能被内层 DataInspectionFailed 取代')
+  assert.equal(r.request_id, outer, 'request_id 仍保留页面外层值')
+  assert.equal(r.error_detail, detail, 'error_detail 保留面板 JSON 原文及内层 request_id')
+  assert.deepEqual(JSON.parse(r.error_detail), { code: 'DataInspectionFailed', message: '<400> InternalError.Algo.DataInspectionFailed: Output data may contain inappropriate content.', request_id: '7794b876-74f6-40f8-929a-1b8dd224fff2' })
+  assert.equal('ignored_error_detail' in r, false)
+  const schema = chat.output.schema.properties.error_detail
+  assert.equal(schema.type, 'string')
+  assert.match(schema.description, /页面「错误详情」面板有内容时出现.*通常是后端返回的 JSON.*DataInspectionFailed.*外层.*仍是页面外层错误码与外层 RequestId.*不会从正常回答正文或隐藏思考里提取.*8000 字符.*截断/s)
+  assert.match(chat.description, /页面「错误详情」面板有内容时还会返回 error_detail.*通常是后端 JSON.*内层 code\/request_id.*分别保留/s)
+  const plainRendered = chat.output.render({}, r)[0].text
+  assert.ok(plainRendered.includes('错误详情：' + detail), '无部分正文的失败渲染必须带出错误详情原文')
+  assert.equal(plainRendered.split(detail).length - 1, 1, 'error 已带详情时渲染不得重复粘贴')
+  assert.match(plainRendered, /DataInspectionFailed.*Output data may contain inappropriate content/s)
+  assert.doesNotMatch(plainRendered, /已保留部分输出/)
+  const savedRendered = chat.output.render({}, { ...r, saved_path: 'C:/snapshots/part.md', saved_chars: 9, partial_output: '部分正文', partial_chars: 4 })[0].text
+  assert.ok(savedRendered.includes('错误详情：' + detail))
+  assert.equal(savedRendered.split(detail).length - 1, 1)
+  assert.match(savedRendered, /已保留部分输出：9 字符.*部分正文/s)
+  const mappedOnly = chat.output.render({}, { ok: false, status: 'failed', error: '外层残留的泛化失败说明', error_code: '10042000', request_id: outer, error_detail: detail })[0].text
+  assert.ok(mappedOnly.includes('错误详情：' + detail), 'error_detail 映射存在时即使 error 文案没附带原文，渲染也要补出')
+  const noDetail = chat.output.render({}, { ok: false, status: 'failed', error: '只有外层错误（错误码：E_OUTER，RequestId：req-1）', error_code: 'E_OUTER', request_id: 'req-1' })[0].text
+  assert.doesNotMatch(noDetail, /错误详情：/)
+})
+
+test('真实收集子进程的事件把 error_detail 原样送到 runScript；非页面错误不带该字段', async () => {
+  const detail = '{"code":"DataInspectionFailed","message":"<400> InternalError.Algo.DataInspectionFailed: Output data may contain inappropriate content.","request_id":"7794b876-74f6-40f8-929a-1b8dd224fff2"}'
+  const payload = { jobId: 'job-page-error-detail', prompt: '会触发平台错误的问题', mode: 'failed-immediate', errorDetail: detail }
+  const r = await runScript({ file: process.execPath, env: process.env }, payload, { timeoutMs: 2000 }, COLLECTOR_FIXTURE)
+  assert.equal(r.stage, 'result')
+  assert.equal(r.result.ok, false)
+  assert.equal(r.result.error_code, 'SSE_TRANSPORT')
+  assert.equal(r.result.error_detail, detail)
+  assert.ok(r.result.error.endsWith('\n错误详情：' + detail))
+  const payloadNoDetail = { jobId: 'job-page-error-plain', mode: 'failed-immediate' }
+  const plain = await runScript({ file: process.execPath, env: process.env }, payloadNoDetail, { timeoutMs: 2000 }, COLLECTOR_FIXTURE)
+  assert.equal(plain.result.ok, false)
+  assert.equal('error_detail' in plain.result, false)
+})
 test('qwen_ai_status 渲染：已知额度显示 used/limit/remaining；耗尽/只读/生成态各自明确；未知不当成充足', () => {
   const ctx = fakeCtx()
   apply(ctx, {})
@@ -365,8 +427,26 @@ test('tools/chat.mjs 不再提供 --thinking，新增 --thinking-budget 默认�
   const catchAt = src.lastIndexOf("catch (e)")
   assert.ok(src.indexOf('const failureHeartbeat = bridge?.readHeartbeat', catchAt) > catchAt)
   assert.ok(src.indexOf('heartbeat: failureHeartbeat', catchAt) > catchAt, '失败结果必须保留最后的只读心跳')
+  assert.match(src.slice(catchAt), /page\?\.errorDetail \? \{ error_detail: String\(page\.errorDetail\) \}/, '失败事件必须把页面错误详情原文一并交给父进程')
 })
 
+
+test('真实收集子进程上报的页面 error_detail 经 runScript 和 qwen_ai_chat 到达工具返回，无需第二次读取页面或快照', async () => {
+  const detail = '{"code":"DataInspectionFailed","message":"<400> InternalError.Algo.DataInspectionFailed: Output data may contain inappropriate content.","request_id":"7794b876-74f6-40f8-929a-1b8dd224fff2"}'
+  const c = { calls: [], runScript: (runtime, payload, opts) => { c.calls.push(payload); return runScript({ file: process.execPath, env: process.env }, { ...payload, mode: 'failed-immediate', errorDetail: detail }, opts, path.join(HERE, 'fixtures', 'fake-collector.mjs')) } }
+  const chat = makeHost(c)
+  const r = await chat.execute({ prompt: '触发页面错误详情' }, {})
+  assert.equal(c.calls.length, 1)
+  assert.equal(r.ok, false)
+  assert.equal(r.status, 'failed')
+  assert.equal(r.error_code, 'SSE_TRANSPORT')
+  assert.equal(r.request_id, 'req-fixture')
+  assert.equal(r.error_detail, detail)
+  assert.ok(r.error.includes('错误详情：' + detail))
+  const txt = chat.output.render({}, r)[0].text
+  assert.ok(txt.includes('错误详情：' + detail))
+  assert.equal(txt.split(detail).length - 1, 1)
+})
 test('随包发布的 cordis.patch.yml 不再关闭深度思考，并注明强制开启、旧 autoThinking 键被忽略', () => {
   const yml = fs.readFileSync(path.join(HERE, '..', 'cordis.patch.yml'), 'utf8')
   assert.doesNotMatch(yml, /autoThinking:\s*false/)

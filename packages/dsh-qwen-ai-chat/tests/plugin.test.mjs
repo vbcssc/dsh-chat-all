@@ -365,6 +365,71 @@ test('parsePageError 从页面错误 bubble 提取错误码、说明和 RequestI
   assert.equal(parsePageError(null), null)
 })
 
+const PAGE_ERROR_DETAIL = '{"code":"DataInspectionFailed","message":"<400> InternalError.Algo.DataInspectionFailed: Output data may contain inappropriate content.","request_id":"7794b876-74f6-40f8-929a-1b8dd224fff2"}'
+const PAGE_ERROR_OUTER_RID = '15d2f9d0-68ca-478f-bdb4-7de8645496b5'
+
+test('parsePageError 保留页面「错误详情」原文：实际文本节点换行、外层错误码/RequestId 与内层 JSON 各自独立', () => {
+  // 形状取自真实错误气泡：TreeWalker 按文本节点收集时，「错误码：」和值、RequestId 标签和值分别在不同行。
+  const raw = ['Qwen4-Max', '抱歉，我无法回答这个问题', '错误码：', '10042000', 'RequestId：', PAGE_ERROR_OUTER_RID, '收起错误详情', PAGE_ERROR_DETAIL].join('\n')
+  const parsed = parsePageError(raw)
+  assert.deepEqual(parsed, { code: '10042000', requestId: PAGE_ERROR_OUTER_RID, message: '抱歉，我无法回答这个问题', errorDetail: PAGE_ERROR_DETAIL })
+  assert.notEqual(parsed.requestId, JSON.parse(PAGE_ERROR_DETAIL).request_id, '外层 RequestId 不能用内层的覆盖')
+  const formatted = formatPageError(parsed)
+  assert.equal(formatted, '千问 AI 平台生成失败：抱歉，我无法回答这个问题（错误码：10042000，RequestId：' + PAGE_ERROR_OUTER_RID + '）\n错误详情：' + PAGE_ERROR_DETAIL)
+  assert.match(formatted, /DataInspectionFailed/)
+  assert.match(formatted, /Output data may contain inappropriate content\./)
+  assert.ok(formatted.endsWith(PAGE_ERROR_DETAIL), '错误详情必须完整保留，不能被压缩成泛化文案')
+  for (const label of ['错误详情', '展开错误详情', '显示错误详情']) {
+    const p = parsePageError(['请求失败', 'error code: E_BACKEND', 'RequestId: outer-1', label, PAGE_ERROR_DETAIL].join('\n'))
+    assert.equal(p.errorDetail, PAGE_ERROR_DETAIL, label + ' 状态的面板原文都应可读')
+  }
+})
+
+test('错误详情解析：无按钮文字时识别结构化 JSON，支持多行 JSON，且超长截断有明确标记；普通错误不伪造详情', () => {
+  assert.deepEqual(parsePageError(['请求失败', 'error code: E_BACKEND', 'RequestId: outer-1'].join('\n')), { code: 'E_BACKEND', requestId: 'outer-1', message: '请求失败' })
+  const structured = JSON.stringify({ code: 'E_DETAIL', message: 'server detail', request_id: 'inner-1' })
+  assert.equal(parsePageError(['请求失败', '错误码：E_BACKEND', 'RequestId：outer-1', structured].join('\n')).errorDetail, structured)
+  const pretty = JSON.stringify({ code: 'E_MULTI', message: '多行详情', limit: 3 }, null, 2)
+  const pPretty = parsePageError(['失败', '错误码：E_OUTER', '错误详情'].concat(pretty.split('\n')).join('\n'))
+  assert.deepEqual(JSON.parse(pPretty.errorDetail), { code: 'E_MULTI', message: '多行详情', limit: 3 })
+  const huge = JSON.stringify({ code: 'E_HUGE', message: 'x'.repeat(9000) })
+  const pLong = parsePageError(['失败', '错误码：E_OUTER', '收起错误详情', huge].join('\n'))
+  assert.ok(pLong.errorDetail.length < 8100)
+  assert.match(pLong.errorDetail, /…（错误详情超过 8000 字符，已截断）$/)
+  assert.equal(parsePageError('这篇文章介绍错误的详情如何展示'), null)
+})
+
+test('readAnswer 把错误详情从页面诊断带到 error；waitAnswer 立即抛出的错误与 pageError 都完整保留它', async () => {
+  const b = new QwenAiBridge({ port: 65533 })
+  const diagnostic = ['Qwen4-Max', '抱歉，我无法回答这个问题', '错误码：', '10042000', 'RequestId：', PAGE_ERROR_OUTER_RID, '收起错误详情', PAGE_ERROR_DETAIL].join('\n')
+  b.session = { evaluate: async () => JSON.stringify({ count: 1, text: '', diagnostic }) }
+  const broken = await b.readAnswer()
+  assert.equal(broken.text, '')
+  assert.equal(broken.error.code, '10042000')
+  assert.equal(broken.error.requestId, PAGE_ERROR_OUTER_RID)
+  assert.equal(broken.error.errorDetail, PAGE_ERROR_DETAIL)
+  b.readAnswer = async () => broken
+  b.isGenerating = async () => false
+  b.isStreamActive = () => false
+  await assert.rejects(() => b.waitAnswer({ timeoutMs: 5000, pollMs: 5 }), (err) => {
+    assert.match(err.message, /^千问 AI 平台生成失败：抱歉/)
+    assert.match(err.message, new RegExp('错误码：10042000.*RequestId：' + PAGE_ERROR_OUTER_RID))
+    assert.ok(err.message.endsWith('\n错误详情：' + PAGE_ERROR_DETAIL))
+    assert.equal(err.pageError.errorDetail, PAGE_ERROR_DETAIL)
+    return true
+  })
+})
+
+test('normalizeCheckpointError 保留 errorDetail；无详情时元数据形状保持兼容', () => {
+  const full = { code: '10042000', requestId: PAGE_ERROR_OUTER_RID, message: '抱歉，我无法回答这个问题', errorDetail: PAGE_ERROR_DETAIL }
+  const err = new Error(formatPageError(full))
+  err.pageError = full
+  assert.deepEqual(normalizeCheckpointError(err), { ...full, detail: err.message })
+  const plain = { code: 'SSE_TRANSPORT', requestId: 'req-plain', message: '网络连接中断' }
+  const e2 = new Error(formatPageError(plain)); e2.pageError = plain
+  assert.deepEqual(normalizeCheckpointError(e2), { ...plain, detail: e2.message })
+  assert.equal('errorDetail' in normalizeCheckpointError(e2), false)
+})
 test('readAnswer 把 markdown 外的纯文本诊断解析为 error，正常正文不带 error', async () => {
   const b = new QwenAiBridge({ port: 65533 })
   b.session = { evaluate: async () => JSON.stringify({ count: 1, text: '', diagnostic: 'Qwen4-Max\n网络连接中断，请检查网络后重试。\n错误码：SSE_TRANSPORT\nRequestId：req-abc' }) }
@@ -686,8 +751,10 @@ test('qwen_ai_chat 输出 schema 与 render 明确区分 generating / completed 
   for (const k of ['job_id', 'waited_ms', 'partial_chars', 'partial_output', 'continuation', 'answer', 'truncated', 'error']) assert.ok(props[k], '缺少字段 ' + k)
   assert.deepEqual(props.continuation.enum, ['session_continue', 'session_continue_no_visible', 'fresh_with_partial'])
   assert.match(props.continuation.description, /session_continue_no_visible=普通常驻会话但停止时没有任何可见正文.*有损唤醒尝试.*不能声称恢复全部思考/s)
-  assert.match(chat.description, /session_continue_no_visible.*最常见的就是仍卡在隐藏思考.*有损尝试.*不能声称已恢复.*不能冒充完整原回答/s)
-  assert.match(chat.description, /传输活动不等于思路前进/s)
+  assert.match(chat.description, /session_continue_no_visible.*正对应上文 thinking_bytes 长期不增长后先中断止损.*有损唤醒尝试.*不能声称已恢复被中断的全部思考.*更不能冒充完整原回答/s)
+  assert.match(chat.description, /thinking_bytes 持续增大.*思考文本仍在产出.*不要发「继续」也不要中断/s)
+  assert.match(chat.description, /sse_bytes、idle_ms 只表示整条回答流的传输活动.*传输在动不等于思路在前进/s)
+  assert.match(chat.description, /thinking_bytes 长时间没有增长、thinking_idle_ms 随实际经过时间不断增大.*停滞/s)
   assert.match(props.continuation.description, /new_visitor:true.*一次性隔离访客上下文已随停止释放.*不能 session:"continue"/)
   assert.match(chat.description, /interrupted.continuation="session_continue".*可再调用/s)
   assert.match(chat.description, /interrupted.continuation="fresh_with_partial".*不能用 session:"continue".*partial_output/s)
@@ -705,8 +772,20 @@ test('qwen_ai_chat 输出 schema 与 render 明确区分 generating / completed 
   assert.match(pendingText, /qwen-abc/)
   assert.match(pendingText, /qwen_ai_chat\(\{ job_id: qwen-abc, timeout_ms: 60000 \}\)/)
   assert.match(pendingText, /interrupt_job_id: "qwen-abc"/)
-  assert.match(pendingText, /awaiting-output 或网络仍在活动通常说明还在深度思考或传输，不要仅因等待久而中断/)
-  assert.match(pendingText, /传输活动不等于思路前进，确实长期实质停滞可止损/)
+  assert.match(pendingText, /判断思考是否还在输出看 heartbeat.thinking_bytes：续取时它持续增大＝思考仍在产出，继续等待即可；sse_bytes 只是整条流传输量，增长不等于思路在前进/)
+  assert.match(pendingText, /仍在 awaiting-output、可见正文为 0，且反复续取 thinking_bytes 长时间不增长、thinking_idle_ms 持续增大，说明思考输出已停滞/)
+  assert.match(pendingText, /interrupt_job_id: "qwen-abc" \}\) 停止僵住的当前轮；返回 interrupted 后再按其 continuation 指引发一次「继续」/)
+  assert.match(pendingText, /若回答已进入 writing、partial_chars 在增长，也不要因思考字节冻结而中断。字段缺失表示尚未采样到，不可当成长时间不增长/)
+  const hbSchema = chat.output.schema.properties.heartbeat.properties
+  for (const k of ['thinking_bytes', 'thinking_idle_ms']) assert.equal(hbSchema[k].type, 'number', '心跳缺少 ' + k)
+  assert.match(hbSchema.thinking_bytes.description, /只读观测到的最大 UTF-8 字节数.*仅计数.*长时间不增长.*发一次「继续」/s)
+  assert.match(hbSchema.thinking_idle_ms.description, /距 thinking_bytes 上次增长.*长时间不增长.*思考停滞/s)
+  const hbRender = chat.output.render({}, { ok: true, status: 'generating', job_id: 'qwen-hb', waited_ms: 60000, partial_chars: 0, heartbeat: { phase: 'awaiting-output', stream_active: true, sse_bytes: 900000, idle_ms: 25, thinking_bytes: 4096, thinking_idle_ms: 185000 } })[0].text
+  assert.match(hbRender, /心跳：等待首段正文（可能正在深度思考或服务端缓冲） · 回答流在途 · SSE 已收 900000 字节 · 距最近网络活动 25 ms · 已观测思考区 4096 字节 · 思考字节已 185000 ms 未增长/)
+  const hbGrowing = chat.output.render({}, { ok: true, status: 'generating', job_id: 'qwen-hb', partial_chars: 0, heartbeat: { phase: 'awaiting-output', stream_active: true, sse_bytes: 500, idle_ms: 10, thinking_bytes: 8192, thinking_idle_ms: 0 } })[0].text
+  assert.match(hbGrowing, /已观测思考区 8192 字节 · 思考字节已 0 ms 未增长/)
+  const noMetrics = chat.output.render({}, { ok: true, status: 'generating', job_id: 'qwen-hb', partial_chars: 0, heartbeat: { phase: 'awaiting-output', stream_active: true, sse_bytes: 999999, idle_ms: 1 } })[0].text
+  assert.doesNotMatch(noMetrics, /已观测思考区 \d+ 字节/)
 
   const partial = '前半段可见正文，停在代码块中间：\n```cpp\nint x = 1;'
   const interrupted = { ok: true, status: 'interrupted', job_id: 'qwen-abc', partial_chars: partial.length, partial_output: partial, saved_path: 'C:/tmp/job.md', saved_chars: partial.length }

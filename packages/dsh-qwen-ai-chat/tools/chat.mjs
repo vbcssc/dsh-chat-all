@@ -253,6 +253,7 @@ try {
     ...(partialOutput ? { partial_output: partialOutput } : {}),
     ...(page?.code || e?.code ? { error_code: String(page?.code || e.code) } : {}),
     ...(page?.requestId || e?.requestId ? { request_id: String(page?.requestId || e.requestId) } : {}),
+    ...(page?.errorDetail ? { error_detail: String(page.errorDetail) } : {}),
     ...(failureQuota ? { quota: failureQuota } : {}),
     ...(failureHeartbeat ? { heartbeat: failureHeartbeat } : {}),
     ...(e?.thinkingStatus ? { thinking: String(e.thinkingStatus) } : {}),

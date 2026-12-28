@@ -37,6 +37,7 @@ export function normalizeCheckpointError(error) {
       code: String(page.code || ''),
       requestId: String(page.requestId || ''),
       message: String(page.message || ''),
+      ...(page.errorDetail ? { errorDetail: String(page.errorDetail) } : {}),
       detail: String(error?.message || page.message || ''),
     }
   }
