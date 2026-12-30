@@ -173,6 +173,22 @@ node tools\chat.mjs "继续展开第三点" --json          # 复用固定会话
 node tools\chat.mjs "它为什么叫这个名字" --new-chat  # 新开对话，不带上文
 ```
 
+### 异步提交与取回（`wait` / `read`）
+
+长任务不想占住调用方的一轮，可以拆成两步：
+
+```
+agent → doubao_chat({ prompt: "……", wait: false })
+     ← { text: "", pending: true, session_id: "38415856216538370", seconds: 3.4 }
+agent → doubao_chat({ session: "38415856216538370", read: true })
+     ← { text: "……", pending: false, session_id: "38415856216538370", seconds: 2.1 }
+```
+
+`wait: false` 只把问题发出去，拿到 `session_id` 就返回；此时 `pending: true`、`text` 为空。
+稍后传同一个 `session` 并带 `read: true`，插件打开该会话读最后一条回答，等文本稳定才返回。
+如果等待超时仍未拿到回答，返回 `pending: true` 和空 `text`，可以过一会儿再读。
+默认的同步调用在正常完成时返回 `pending: false`。
+
 ### 传文件给豆包
 
 给 `files` 一组本地绝对路径，豆包会先读文件再回答——总结报告、提取表格要点、

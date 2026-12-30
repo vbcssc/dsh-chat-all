@@ -202,6 +202,31 @@ test('doubao_chat render 报告会话名与重命名结果', () => {
   assert.match(byId[0].text, /会话 123456789012345/)
 })
 
+test('doubao_chat 的返回 schema 声明 pending，尚未完成时不渲染成空回答', () => {
+  const { ctx, registered } = fakeCtx()
+  apply(ctx, {})
+  const chat = registered.find((d) => d.name === 'doubao_chat')
+  // 返回值里的每个字段都必须在严格 schema 里声明，否则 Harness 会判 INVALID_TOOL_OUTPUT
+  for (const key of ['text', 'seconds', 'attached', 'session_id', 'session_name', 'renamed', 'truncated', 'pending', 'mode', 'model', 'model_warning']) {
+    assert.ok(chat.output.schema.properties[key], `返回字段 ${key} 必须在 output.schema 里声明`)
+  }
+  assert.equal(chat.output.schema.properties.pending.type, 'boolean')
+  assert.match(chat.description, /`pending` 为 true/)
+
+  const queued = chat.output.render({}, {
+    text: '', seconds: 3.4, attached: 0, session_id: '38415856216538370',
+    renamed: false, truncated: false, pending: true,
+  })
+  assert.ok(Array.isArray(queued))
+  assert.match(queued[0].text, /尚未完成/)
+  assert.match(queued[0].text, /38415856216538370/)
+  assert.match(queued[0].text, /read: true/)
+  assert.doesNotMatch(queued[0].text, /豆包回答（/)
+
+  const settled = chat.output.render({}, { text: '答', seconds: 3.1, session_id: '38415856216538370', pending: false })
+  assert.match(settled[0].text, /^豆包回答（/)
+})
+
 test('会话映射表：数字当 id、未登记名字待绑定、绑定后可解析', () => {
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'doubao-map-'))
   const oldProfile = process.env.USERPROFILE

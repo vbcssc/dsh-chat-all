@@ -463,7 +463,7 @@ function buildChatDescription(formatHint) {
     lines.push('输出格式：当前没有配置格式约定，豆包按自己的习惯排版；需要特定格式就在 `prompt` 里直接说。', '')
   }
 
-  lines.push('返回 `text` 与耗时。`truncated` 为 true 表示等到超时、只拿到已生成的部分。')
+  lines.push('返回 `text` 与耗时。`truncated` 为 true 表示等到超时、只拿到已生成的部分；`pending` 为 true 表示回答尚未完成（`text` 为空），用 `session_id` 配合 `read: true` 取回。')
   return lines.join('\n')
 }
 
@@ -524,6 +524,7 @@ const CHAT_OUTPUT = {
       session_name: { type: 'string', description: '会话名称（传了 session 名称时才有）' },
       renamed: { type: 'boolean', description: '是否成功把豆包界面里的会话标题改成了 session_name' },
       truncated: { type: 'boolean', description: '是否因超时只拿到部分回答' },
+      pending: { type: 'boolean', description: '回答是否尚未完成：true 表示任务已提交或还没等到答案，text 为空，稍后用 session_id 配合 read: true 取回' },
       mode: { type: 'string', description: '实际生效的工作模式（对话／本地电脑／云电脑）' },
       model: { type: 'string', description: '实际生效的模型名' },
       model_warning: { type: 'string', description: '切换模式或模型失败时的说明；成功时不出现' },
@@ -534,6 +535,13 @@ const CHAT_OUTPUT = {
   render: (_args, value) => {
     const bits = [`${value.seconds.toFixed(1)}s`]
     if (value.attached) bits.push(`${value.attached} 个附件`)
+    if (value.pending) {
+      if (value.session_id) bits.push(`会话 ${value.session_id}`)
+      const next = value.session_id
+        ? `稍后用 session: "${value.session_id}", read: true 取回。`
+        : '没有拿到 session_id，稍后无法用 read: true 取回。'
+      return [{ type: 'text', text: `豆包回答尚未完成（${bits.join('，')}）：${next}` }]
+    }
     if (value.session_name) bits.push(`会话「${value.session_name}」${value.renamed ? '' : '（标题未改成功）'}`)
     else if (value.session_id) bits.push(`会话 ${value.session_id}`)
     if (value.truncated) bits.push('超时截断，仅为已生成部分')
