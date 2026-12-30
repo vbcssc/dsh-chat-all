@@ -267,7 +267,26 @@ function buildChatDescription(config) {
     '',
     '上下文用量：completed 结果的 usage 是本轮 console4Json 响应里的真实统计——input_tokens 是输入（含历史上下文），',
     'output_tokens 是回答消耗，context_window 是页面模型信息里的 ContextWindow（1000000），usage.percent = total_tokens / context_window × 100。',
+    '节省 token 估算：completed 结果顶层的 estimated_saved_tokens 是本插件给主模型的粗略节省值，优先取 usage.total_tokens，缺失时取 usage.input_tokens + usage.output_tokens。它把千问本轮处理的输入和输出都当作替主模型完成的毛工作量，未扣主模型写工具调用、阅读回答和核对结果的 token，也没有主模型不调用千问时的真实基线，因此是毛估算，不是主模型账单的精确净节省；没有真实 usage 时不出现，不报 0。',
   ].join('\n')
+}
+
+/**
+ * 估算千问替主模型分担的 token 毛量：优先平台 total_tokens，缺失时用 input_tokens + output_tokens。
+ * 参数是已映射的 usage；无效或信息不足返回 undefined，不把未知当成 0。
+ */
+export function estimateSavedTokens(usage) {
+  if (!usage || typeof usage !== 'object') return undefined
+  const num = (v) => {
+    if (v === null || v === undefined || (typeof v === 'string' && !v.trim())) return undefined
+    const n = Number(v)
+    return Number.isFinite(n) && n >= 0 ? n : undefined
+  }
+  const total = num(usage.total_tokens)
+  if (total !== undefined) return total
+  const input = num(usage.input_tokens)
+  const output = num(usage.output_tokens)
+  return input !== undefined && output !== undefined ? input + output : undefined
 }
 
 /**
@@ -333,6 +352,7 @@ export function mapSavedFields(r) {
 /** 把子进程/桥接的 completed 结果转成工具输出。 */
 function toCompletedOutput(r) {
   const usage = mapUsage(r.usage)
+  const estimatedSavedTokens = estimateSavedTokens(usage)
   return {
     ok: true,
     status: 'completed',
@@ -346,6 +366,7 @@ function toCompletedOutput(r) {
     ...(typeof r.thinking_requested === 'boolean' ? { thinking_requested: r.thinking_requested } : {}),
     ...(Number.isFinite(Number(r.thinking_budget)) ? { thinking_budget: Number(r.thinking_budget) } : {}),
     ...(usage ? { usage } : {}),
+    ...(estimatedSavedTokens !== undefined ? { estimated_saved_tokens: estimatedSavedTokens } : {}),
     ...(mapQuota(r.quota) ? { quota: mapQuota(r.quota) } : {}),
     ...mapSavedFields(r),
   }
@@ -481,6 +502,10 @@ const CHAT_OUTPUT = {
         },
         additionalProperties: false,
       },
+      estimated_saved_tokens: {
+        type: 'number',
+        description: '仅 completed 且拿到真实 usage 时出现：估算千问本轮替主模型分担的 token 毛量，优先等于 usage.total_tokens，缺失时等于 usage.input_tokens + usage.output_tokens。它把千问的输入与输出都计入外部工作量，未扣主模型调用与阅读回答的开销，不是主模型账单的实测净节省，只用于量级参考；无 usage 时省略，不伪造 0。',
+      },
       error: { type: 'string', description: 'failed 时的具体错误说明；平台页面有错误详情时会另起一行附上「错误详情：」原文，同时映射到 error_detail。' },
     },
     required: ['ok'],
@@ -600,6 +625,7 @@ const CHAT_OUTPUT = {
     if (value.message_chars) bits.push(`${value.message_chars} 字符`)
     if (value.truncated) bits.push('上游确认截断')
     if (value.usage && Number.isFinite(Number(value.usage.percent))) bits.push(`上下文已用 ${Number(value.usage.percent).toFixed(2)}%`)
+    if (Number.isFinite(Number(value.estimated_saved_tokens)) && Number(value.estimated_saved_tokens) >= 0) bits.push('预计节省 ' + Number(value.estimated_saved_tokens) + ' tokens（按千问用量毛估）')
     if (value.thinking) bits.push(`深度思考 强制开启 → ${value.thinking}`)
     if (Number.isFinite(Number(value.thinking_budget))) bits.push(`thinking_budget ${value.thinking_budget}`)
     if (describeQuota(value.quota)) bits.push(describeQuota(value.quota))

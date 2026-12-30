@@ -6,7 +6,7 @@ import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { spawnSync } from 'node:child_process'
 
-import { apply, resolveConfig, mapUsage, mapSavedFields, runScript, name, inject } from '../lib/index.js'
+import { apply, resolveConfig, mapUsage, estimateSavedTokens, mapSavedFields, runScript, name, inject } from '../lib/index.js'
 import { AnswerCheckpoint, DEFAULT_CHECKPOINT_DIR, checkpointKey, discardCheckpoint, normalizeCheckpointError, readSavedText } from '../lib/checkpoint.mjs'
 import { QwenAiBridge, selectChatMode, parseUsageFromSse, parsePageError, formatPageError, buildFileBlock, DEFAULT_PORT, DEFAULT_HOME, QWEN_AI_CONTEXT_WINDOW } from '../lib/bridge.mjs'
 
@@ -191,6 +191,16 @@ test('mapUsage 把 bridge 的 usage 转成 snake_case，缺的字段不写', () 
   assert.equal(mapUsage({ inputTokens: null, percent: undefined }), undefined)
 })
 
+test('estimateSavedTokens 优先平台 total_tokens，缺失时用 input+output；无有效用量或字段不全不报数', () => {
+  assert.equal(estimateSavedTokens({ input_tokens: 73, output_tokens: 14, total_tokens: 87 }), 87)
+  assert.equal(estimateSavedTokens({ input_tokens: 120, output_tokens: 30 }), 150, 'total_tokens 缺失时才相加')
+  assert.equal(estimateSavedTokens({ input_tokens: 120, output_tokens: 30, total_tokens: null }), 150)
+  assert.equal(estimateSavedTokens({ input_tokens: '120', output_tokens: '30', total_tokens: '' }), 150)
+  assert.equal(estimateSavedTokens({ input_tokens: 73, output_tokens: 14, total_tokens: 60 }), 60, '平台给的 total 与分项不一致也以平台 total 为准，不自行改算')
+  assert.equal(estimateSavedTokens({ total_tokens: 0 }), 0, '真实 0 是有效用量')
+  for (const bad of [null, undefined, {}, { total_tokens: null }, { output_tokens: 14 }, { input_tokens: 73 }, { input_tokens: -1, output_tokens: 14 }, { input_tokens: 73, output_tokens: NaN }, { total_tokens: -1 }, { total_tokens: 'unknown' }, { total_tokens: '  ' }]) assert.equal(estimateSavedTokens(bad), undefined, '无效或不足的用量不可伪造为 0: ' + JSON.stringify(bad))
+})
+
 test('qwen_ai_chat 的输出 schema 声明 usage 对象', () => {
   const ctx = fakeCtx()
   apply(ctx, {})
@@ -199,6 +209,10 @@ test('qwen_ai_chat 的输出 schema 声明 usage 对象', () => {
   assert.equal(u.type, 'object')
   assert.equal(u.additionalProperties, false)
   assert.deepEqual(Object.keys(u.properties).sort(), ['context_window', 'input_tokens', 'output_tokens', 'percent', 'progress', 'total_tokens'])
+  const est = chat.output.schema.properties.estimated_saved_tokens
+  assert.equal(est.type, 'number')
+  assert.match(est.description, /仅 completed 且拿到真实 usage.*优先等于 usage\.total_tokens.*缺失时等于 usage\.input_tokens \+ usage\.output_tokens.*未扣主模型调用与阅读回答的开销.*不是主模型账单的实测净节省.*无 usage 时省略，不伪造 0/s)
+  assert.equal('estimatedSavedTokens' in u.properties, false, '估算在顶层，不混入平台原始 usage')
 })
 
 test('描述里说明 usage 各字段的含义', () => {
@@ -208,6 +222,7 @@ test('描述里说明 usage 各字段的含义', () => {
   assert.match(chat.description, /usage\.percent/)
   assert.match(chat.description, /input_tokens/)
   assert.match(chat.description, /ContextWindow/)
+  assert.match(chat.description, /estimated_saved_tokens.*优先取 usage\.total_tokens，缺失时取 usage\.input_tokens \+ usage\.output_tokens.*毛工作量.*未扣主模型写工具调用、阅读回答和核对结果的 token.*真实基线.*毛估算，不是主模型账单的精确净节省.*没有真实 usage 时不出现，不报 0/s)
 })
 
 test('render 在拿到 usage 时显示上下文百分比，没拿到时不显示', () => {
@@ -216,8 +231,15 @@ test('render 在拿到 usage 时显示上下文百分比，没拿到时不显示
   const chat = ctx.registered.find((t) => t.name === 'qwen_ai_chat')
   const withUsage = chat.output.render({}, { ok: true, answer: 'OK', seconds: 10.7, usage: { percent: 0.0087 } })
   assert.match(withUsage[0].text, /上下文已用 0\.01%/)
+  assert.doesNotMatch(withUsage[0].text, /预计节省/, '没有估算字段时不显示 0 或猜测')
+  const withSaving = chat.output.render({}, { ok: true, status: 'completed', answer: 'OK', seconds: 10.7, usage: { percent: 0.0087 }, estimated_saved_tokens: 14850 })
+  assert.match(withSaving[0].text, /上下文已用 0\.01% · 预计节省 14850 tokens（按千问用量毛估）/)
+  const zero = chat.output.render({}, { ok: true, status: 'completed', answer: 'OK', estimated_saved_tokens: 0 })
+  assert.match(zero[0].text, /预计节省 0 tokens（按千问用量毛估）/, '平台明确报告的 0 是已知值')
+  const negative = chat.output.render({}, { ok: true, status: 'completed', answer: 'OK', estimated_saved_tokens: -5 })
+  assert.doesNotMatch(negative[0].text, /预计节省/)
   const without = chat.output.render({}, { ok: true, answer: 'OK', seconds: 10.7 })
-  assert.doesNotMatch(without[0].text, /上下文已用/)
+  assert.doesNotMatch(without[0].text, /上下文已用|预计节省/)
 })
 
 test('readUsage 从捕获到的 usage 计算百分比', async () => {
@@ -879,6 +901,7 @@ test('job_id 续取：未完成重复返回同一句柄；完成后给全文和�
   assert.equal(final.usage.context_window, 1000000)
   assert.equal(final.usage.percent, 0.0087)
   assert.equal(final.usage.progress, 0.000087)
+  assert.equal(final.estimated_saved_tokens, 87, '后台完成折算的毛节省来自真实 usage.total_tokens')
   assert.equal('job_id' in final, false, 'completed 是最终答案，不再需要句柄')
   assert.equal(c.calls.length, 1)
   assert.equal(c.kills.length, 0)

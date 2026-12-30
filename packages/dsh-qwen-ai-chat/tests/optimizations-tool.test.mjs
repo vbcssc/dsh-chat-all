@@ -63,6 +63,8 @@ test('工具 schema 声明 session/new_visitor、heartbeat/quota；thinking 不�
   assert.equal(p.thinking.type, 'string', '输出 thinking 是实际状态字符串')
   assert.equal(p.thinking_requested.type, 'boolean')
   assert.equal(p.thinking_budget.type, 'number')
+  assert.equal(p.estimated_saved_tokens.type, 'number')
+  assert.match(p.estimated_saved_tokens.description, /估算千问本轮替主模型分担的 token 毛量.*usage\.total_tokens.*usage\.input_tokens \+ usage\.output_tokens.*不是主模型账单的实测净节省.*无 usage 时省略，不伪造 0/s)
   assert.equal(p.heartbeat.type, 'object')
   assert.ok(p.heartbeat.properties.phase.enum.includes('awaiting-output'))
   assert.equal(p.heartbeat.properties.thinking_bytes.type, 'number')
@@ -79,6 +81,46 @@ test('工具 schema 声明 session/new_visitor、heartbeat/quota；thinking 不�
   assert.equal(typeof chat.output.render, 'function')
   const s = status.output.schema.properties
   for (const k of ['quota', 'pageReady', 'composerEditable', 'generating', 'pageNotice']) assert.ok(s[k], 'status缺字段 ' + k)
+})
+
+test('completed 的节省估算由真实 usage 派生：同步完成/前景都显示，total 优先、缺失才相加，未知字段省略不报0', async () => {
+  const c = makeCollector()
+  const chat = makeHost(c)
+  const r = await chat.execute({ prompt: '替我分析这些资料' }, {})
+  assert.equal(r.usage.total_tokens, 87)
+  assert.equal(r.estimated_saved_tokens, 87)
+  assert.equal(r.usage.estimated_saved_tokens, undefined, '不改写千问平台原始 usage 口径')
+  let text = chat.output.render({}, r)[0].text
+  assert.match(text, /上下文已用 0\.01% · 预计节省 87 tokens（按千问用量毛估）/)
+
+  c.raw = (payload) => completedRaw(payload, { usage: { inputTokens: 120, outputTokens: 30, contextWindow: 1000000 } })
+  const fallback = await chat.execute({ prompt: '只报告输入输出' }, {})
+  assert.equal(fallback.estimated_saved_tokens, 150, 'total 缺失时用输入加输出')
+  assert.equal('total_tokens' in fallback.usage, false, '不把估算写回原始 usage')
+  assert.match(chat.output.render({}, fallback)[0].text, /预计节省 150 tokens（按千问用量毛估）/)
+
+  c.raw = (payload) => completedRaw(payload, { usage: { inputTokens: 120, outputTokens: 30, totalTokens: 123, contextWindow: 1000000 } })
+  const totalWins = await chat.execute({ prompt: '平台 total 与分项不一致' }, {})
+  assert.equal(totalWins.estimated_saved_tokens, 123, '有 total 时直接用平台值')
+
+  c.raw = (payload) => { const v = completedRaw(payload); delete v.usage; return v }
+  const noUsage = await chat.execute({ prompt: '没抓到用量' }, {})
+  assert.equal(noUsage.ok, true)
+  assert.equal('usage' in noUsage, false)
+  assert.equal('estimated_saved_tokens' in noUsage, false, '无真实用量时不伪造 0')
+  assert.doesNotMatch(chat.output.render({}, noUsage)[0].text, /预计节省/)
+
+  c.raw = (payload) => completedRaw(payload, { usage: { outputTokens: 14 } })
+  const incomplete = await chat.execute({ prompt: '用量字段不全' }, {})
+  assert.equal(incomplete.usage.output_tokens, 14)
+  assert.equal('estimated_saved_tokens' in incomplete, false, '缺 total 且缺 input 时信息不足，不用输出单项冒充总节省')
+  assert.doesNotMatch(chat.output.render({}, incomplete)[0].text, /预计节省/)
+
+  const failedCollector = makeCollector('failed')
+  failedCollector.raw = (payload) => ({ type: 'result', jobId: payload.jobId, ok: false, status: 'failed', error: '平台失败', usage: { inputTokens: 120, outputTokens: 30, totalTokens: 150 } })
+  const failed = await makeHost(failedCollector).execute({ prompt: '会失败' }, {})
+  assert.equal(failed.ok, false)
+  assert.equal('estimated_saved_tokens' in failed, false, '失败不算节省')
 })
 
 test('工具说明讲清默认 fresh、显式 continue、每次强制深度思考且无关闭参数、旧访客耗尽不重试和心跳含义', () => {

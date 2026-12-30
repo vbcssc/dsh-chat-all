@@ -100,7 +100,7 @@ chrome.exe --incognito \
 
 ## 只读心跳与访客额度
 
-`generating` 结果会附 `heartbeat` 与 `quota`；正常 `completed` 也附结束时重新核对的 `quota` 和原有 `usage`；`failed` 若桥接仍在则保留最后的 `heartbeat` 与 `quota`（例如 `CDP_STREAM_FAILED`、额度或只读预检失败）。从未连上或根本没有可用观测时不虚构这些字段，未知不等于额度充足或回答正常。
+`generating` 结果会附 `heartbeat` 与 `quota`；正常 `completed` 也附结束时重新核对的 `quota`、原有 `usage` 和派生的 `estimated_saved_tokens`；`failed` 若桥接仍在则保留最后的 `heartbeat` 与 `quota`（例如 `CDP_STREAM_FAILED`、额度或只读预检失败）。从未连上或根本没有可用观测时不虚构这些字段，未知不等于额度充足或回答正常。
 
 **`heartbeat` 是只读进度快照，不是思考正文。** 网络侧字段为 `phase`、`stream_active`、`sse_bytes`，观测到活动后才有 `idle_ms`；另有可选的思考区计数 `thinking_bytes`、`thinking_idle_ms`，只有本轮真的采样到思考区时才出现：
 
@@ -199,7 +199,7 @@ chrome.exe --incognito \
 1. **在预算内正常写完**：`waitAnswer()` 确认正文稳定、停止生成按钮消失、SSE 已结束，返回：
 
    ```json
-   { "ok": true, "status": "completed", "answer": "完整正文…", "truncated": false, "usage": { "total_tokens": 1545 }, "saved_path": "…\\job-qwen-….md", "saved_chars": 24560 }
+   { "ok": true, "status": "completed", "answer": "完整正文…", "truncated": false, "usage": { "total_tokens": 1545 }, "estimated_saved_tokens": 1545, "saved_path": "…\\job-qwen-….md", "saved_chars": 24560 }
    ```
 
 2. **预算到期，Qwen 仍在生成**：即使正文只有半截或一个字都还没出，也返回：
@@ -422,14 +422,26 @@ Qwen4-Max 把每次回答的用量放在 SSE 流里：`cs-stream.qianwenai.com/s
 随 `qwen_ai_chat` 返回值给出：
 
 ```json
-"usage": {"input_tokens":73,"output_tokens":14,"total_tokens":87,"context_window":1000000,"percent":0.0087,"progress":0.000087}
+"usage": {"input_tokens":73,"output_tokens":14,"total_tokens":87,"context_window":1000000,"percent":0.0087,"progress":0.000087},
+"estimated_saved_tokens": 87
 ```
 
 - `input_tokens` 是本轮输入（含历史上下文），约等于发言当时的上下文长度。
 - `context_window` = 1000000：页面模型信息接口响应里的 `"ModelInfo":{"ContextWindow":1000000,...}`（同一个响应里还有 `contextWindow: 1000000`）。它是导出常量 `QWEN_AI_CONTEXT_WINDOW`，模型换了要改。
 - `percent = total_tokens / context_window × 100`。
 - 每次 `ask()` 发送前清空（`resetUsage()`）；原收集进程保持同一条 CDP 连接，所以从 `generating` 续取到 `completed` 时仍能拿到本轮最终 `usage`；pending 阶段不带 `usage` 字段。
-- render 首行显示「上下文已用 x.xx%」。
+- render 首行显示「上下文已用 x.xx%」，有估算时再显示「预计节省 N tokens（按千问用量毛估）」。
+
+### 估算帮你节省的 token
+
+`completed` 结果顶层的 `estimated_saved_tokens` 是每一次成功回答的**毛节省估算**，工具调用结果和上面的首行摘要都会给出。它只由千问平台真实报告的 `usage` 派生，不改变原始 `usage`，不进入磁盘快照：
+
+- 有有效的 `usage.total_tokens` 时直接取它。
+- `total_tokens` 缺失或无效时，只有 `input_tokens` 与 `output_tokens` 均为有效非负数才取两者之和。
+- 没有真实 `usage`，或回退所需的两项不全时省略该字段；渲染也不显示估算。平台明确报告的 `0` 是有效值，不会被当成缺失。
+- 只对 `completed` 计算。`generating`、`failed`、`cancelled`、`interrupted` 不报节省；同一任务被 `job_id` 重复领取时返回缓存的同一个估算值，不会按领取次数重复计算。
+
+**口径与边界。** 例如 `input_tokens=73, output_tokens=14, total_tokens=87` 时显示「预计节省 87 tokens」。这个数把千问本轮处理的输入（含资料、原要求、历史上下文、思考预算带来的消耗）和输出都当作外部替你完成的毛工作量；它**不是**主模型账单实测的净节省。实际主模型仍要花 token 写工具调用、读回最终回答并可能复核或修改；未调用千问时主模型也不一定用完全相同的方式、同样的 tokenizer 或同样的 token 数完成任务；隐藏思考是否全计入取决于平台自己的 `output_tokens` 口径。这里的 87 与 `thinking_bytes` 的 UTF-8 字节数无关，也不表示你获得了 87 个主模型计费 token 的返还。适合看量级；要比较收益请以同一任务、同一主模型和工具调用前后实际用量做对照。每个完成结果只有一个估算，没有自动累加跨任务或跨重启的历史总数；要汇总请按不同 `job_id` 的最终结果求和。
 
 ## 平台自身的上传额度
 
@@ -462,7 +474,7 @@ className 里有没有 `bg-neutral-100`。代价是页面换肤或改 Tailwind �
 npm test
 ```
 
-138 项自动测试，全部离线（不连 CDP、不向平台提交问题）：三组分别覆盖原插件契约与回归、桥接/页面优化、以及工具宿主层。原套件保留配置合并、工具注册、输入/输出 schema、文件块拼装、路径校验、端口状态、SSE 在途跟踪、停止按钮探针、正文稳定判定与等待到期返回 `generating`、原收集子进程后台续收、`job_id` 续取与结果缓存、usage 保留、误发「继续」/新 prompt 的覆盖保护、并发启动保护、显式取消、子进程崩溃/中止/UTF-8 跨块、SSE_TRANSPORT 页面错误解析，以及快照单调写入/原子替换/失败恢复/取消清理、真实子进程事件与最终失败路径、CLI 读 stdin 时序和新任务分流；还覆盖 `partial_output` 把已落盘失败正文原样内联进返回与 render（含边界标记、文件不可读/空白时省略并保留 `saved_path` 回退、父进程从 `saved_path` 读盘兜底、子进程事件透传，以及 generating 后收集进程崩溃仍保留已上报快照并内联正文）。新增覆盖：强制深度思考（旧 `autoThinking:false` 与调用方 `thinking:false` 被忽略、只有 already-on/clicked-on 才提交、unverified/no-button/error 以 `THINKING_NOT_ENABLED` 失败关闭、工具 schema/CLI 不再暴露开关）、默认 `fresh` 与显式 `continue` 的健康会话/空会话/错误气泡/忙拒绝、`newChat` 就绪判据和只读/耗尽预检、提交前再次校验空框/禁用按钮/只读/忙且不点发送、额度响应解析与页面提示校正、心跳字节/阶段/失败与主动取消区别、`CDP_STREAM_FAILED` 宽限后及时失败和页面错误优先、深度思考按钮精确复读状态、`thinkingBudget` 默认 16384/合法覆盖/非法回退、非法或写入失败不提交、工具层拒绝模型传 `thinking_budget`、CLI/stdin 范围校验、结果 `thinking_budget` 映射与渲染、结果白名单映射与渲染、`runScript` 对已交出 stage 的后续心跳/额度和最终结果更新，以及 `qwen_ai_status` 的页面健康/额度输出；还覆盖 `new_visitor` 默认关闭与工具层按次透传、只能配 `session:fresh` 且不能和续取/取消混用、提交前额度耗尽错误指向新访客上下文，以及隔离桥接关闭时释放临时浏览器上下文并关闭页面/浏览器两条连接。还覆盖自动拉起 Chrome 与 `Qwen4-Max.lnk` 一致的 `--incognito` 参数契约（含 `--app` 与普通 URL 模式）。本次新增覆盖：`interrupt_job_id` 的输入/输出 schema 与模型指导（含实测「继续」越过可见断点的警告）、成功停止后的可见正文内联与中断快照、零可见正文时普通常驻会话返回 `session_continue_no_visible` 并允许一次有损同会话唤醒、中断渲染明确没有隐藏前缀或恢复保证、隔离零正文不提供同会话路径、原收集器迟到 `completed` 被扣住且父进程纠正快照、`job.savedPath` 初始为空时从最新 `progress.savedPath` 读盘兜底、停止失败/钩子抛错/并发重复中断仍保留原任务、自然完成竞态返回 `completed` 不伪造 `interrupted`、已完成后重复请求幂等不重点击，以及中断后允许显式新发「继续」且只返回新轮次结果、互斥参数与未知任务校验；后续补充桥接 `targetId` 选项、一次性隔离访客任务保留真实 target、`continuation="fresh_with_partial"` 分流与面向 `fresh` 带前缀的渲染，以及 output schema 中 `continuation` 的三种取值与实测接缝警告。本次新增思考字节遥测覆盖：`readAnswer` 仅在页面内用 `TextEncoder` 计算 UTF-8 长度，只带出取整计数并丢弃夹具中的思考正文、未知字段和未观测样本；`_observeThinking`/`readHeartbeat` 的峰值单调、同值不刷新、折叠缩短不回退、采样失败不清零、`resetUsage` 新轮清空，以及 `waitAnswer` 每轮与预算到期的真实采样、停滞时 `thinkingIdleMs` 随实际时间增长；`mapHeartbeat` 白名单映射 `thinking_bytes`/`thinking_idle_ms` 并丢弃注入的思考文本，工具层 `generating` 原样保留计数、render 输出已观测字节数与未增长毫秒，以及 schema/说明明确“增长则等待、长期不增且 idle 增大则先中断再发一次继续、正文增长时不中断、字段缺失不可当停滞”。本次新增错误详情覆盖：用实际错误气泡的文本节点换行形状验证 `parsePageError` 保留 `DataInspectionFailed` 原文、外层 `error_code`/`request_id` 与内层 JSON 的 `code`/`request_id` 相互独立；无按钮、多行 JSON、超长 8000 字符显式截断与普通错误不伪造；`readAnswer`/`waitAnswer`/`formatPageError`/`normalizeCheckpointError` 在各层保留详情；`qwen_ai_chat` 失败对象及渲染（含无部分正文、有部分正文、仅映射详情三种形态）都显示原文且不重复，真实子进程事件经 `runScript` 到工具返回的端到端离线链路保留 `error_detail`。以上自动测试全部离线，不连 CDP、不向平台发送真实提问；主动中断的真实页面验收另见上文「实机验收（2026-12-27）」，下方保留历史提交记录。
+140 项自动测试，全部离线（不连 CDP、不向平台提交问题）：三组分别覆盖原插件契约与回归、桥接/页面优化、以及工具宿主层。原套件保留配置合并、工具注册、输入/输出 schema、文件块拼装、路径校验、端口状态、SSE 在途跟踪、停止按钮探针、正文稳定判定与等待到期返回 `generating`、原收集子进程后台续收、`job_id` 续取与结果缓存、usage 保留、误发「继续」/新 prompt 的覆盖保护、并发启动保护、显式取消、子进程崩溃/中止/UTF-8 跨块、SSE_TRANSPORT 页面错误解析，以及快照单调写入/原子替换/失败恢复/取消清理、真实子进程事件与最终失败路径、CLI 读 stdin 时序和新任务分流；还覆盖 `partial_output` 把已落盘失败正文原样内联进返回与 render（含边界标记、文件不可读/空白时省略并保留 `saved_path` 回退、父进程从 `saved_path` 读盘兜底、子进程事件透传，以及 generating 后收集进程崩溃仍保留已上报快照并内联正文）。新增覆盖：强制深度思考（旧 `autoThinking:false` 与调用方 `thinking:false` 被忽略、只有 already-on/clicked-on 才提交、unverified/no-button/error 以 `THINKING_NOT_ENABLED` 失败关闭、工具 schema/CLI 不再暴露开关）、默认 `fresh` 与显式 `continue` 的健康会话/空会话/错误气泡/忙拒绝、`newChat` 就绪判据和只读/耗尽预检、提交前再次校验空框/禁用按钮/只读/忙且不点发送、额度响应解析与页面提示校正、心跳字节/阶段/失败与主动取消区别、`CDP_STREAM_FAILED` 宽限后及时失败和页面错误优先、深度思考按钮精确复读状态、`thinkingBudget` 默认 16384/合法覆盖/非法回退、非法或写入失败不提交、工具层拒绝模型传 `thinking_budget`、CLI/stdin 范围校验、结果 `thinking_budget` 映射与渲染、结果白名单映射与渲染、`runScript` 对已交出 stage 的后续心跳/额度和最终结果更新，以及 `qwen_ai_status` 的页面健康/额度输出；还覆盖 `new_visitor` 默认关闭与工具层按次透传、只能配 `session:fresh` 且不能和续取/取消混用、提交前额度耗尽错误指向新访客上下文，以及隔离桥接关闭时释放临时浏览器上下文并关闭页面/浏览器两条连接。还覆盖自动拉起 Chrome 与 `Qwen4-Max.lnk` 一致的 `--incognito` 参数契约（含 `--app` 与普通 URL 模式）。本次新增覆盖：`interrupt_job_id` 的输入/输出 schema 与模型指导（含实测「继续」越过可见断点的警告）、成功停止后的可见正文内联与中断快照、零可见正文时普通常驻会话返回 `session_continue_no_visible` 并允许一次有损同会话唤醒、中断渲染明确没有隐藏前缀或恢复保证、隔离零正文不提供同会话路径、原收集器迟到 `completed` 被扣住且父进程纠正快照、`job.savedPath` 初始为空时从最新 `progress.savedPath` 读盘兜底、停止失败/钩子抛错/并发重复中断仍保留原任务、自然完成竞态返回 `completed` 不伪造 `interrupted`、已完成后重复请求幂等不重点击，以及中断后允许显式新发「继续」且只返回新轮次结果、互斥参数与未知任务校验；后续补充桥接 `targetId` 选项、一次性隔离访客任务保留真实 target、`continuation="fresh_with_partial"` 分流与面向 `fresh` 带前缀的渲染，以及 output schema 中 `continuation` 的三种取值与实测接缝警告。本次新增思考字节遥测覆盖：`readAnswer` 仅在页面内用 `TextEncoder` 计算 UTF-8 长度，只带出取整计数并丢弃夹具中的思考正文、未知字段和未观测样本；`_observeThinking`/`readHeartbeat` 的峰值单调、同值不刷新、折叠缩短不回退、采样失败不清零、`resetUsage` 新轮清空，以及 `waitAnswer` 每轮与预算到期的真实采样、停滞时 `thinkingIdleMs` 随实际时间增长；`mapHeartbeat` 白名单映射 `thinking_bytes`/`thinking_idle_ms` 并丢弃注入的思考文本，工具层 `generating` 原样保留计数、render 输出已观测字节数与未增长毫秒，以及 schema/说明明确“增长则等待、长期不增且 idle 增大则先中断再发一次继续、正文增长时不中断、字段缺失不可当停滞”。本次新增错误详情覆盖：用实际错误气泡的文本节点换行形状验证 `parsePageError` 保留 `DataInspectionFailed` 原文、外层 `error_code`/`request_id` 与内层 JSON 的 `code`/`request_id` 相互独立；无按钮、多行 JSON、超长 8000 字符显式截断与普通错误不伪造；`readAnswer`/`waitAnswer`/`formatPageError`/`normalizeCheckpointError` 在各层保留详情；`qwen_ai_chat` 失败对象及渲染（含无部分正文、有部分正文、仅映射详情三种形态）都显示原文且不重复，真实子进程事件经 `runScript` 到工具返回的端到端离线链路保留 `error_detail`。本次新增节省估算覆盖：`estimateSavedTokens` 的 total 优先、缺失或空值/字符串合法回退、分项不全/负数/NaN/空串不产假 0、显式 0 有效；输出 schema、模型描述和 render 首行对毛估算与边界的说明；工具层同步 completed 的 `estimated_saved_tokens`、原始 `usage` 不被改写、total 优先、缺失时 input+output 回退、无 usage 或只有输出单项时省略、失败不计节省；后台任务完成后经 `job_id` 续取得到同一估算，重复领取仍走缓存。以上自动测试全部离线，不连 CDP、不向平台发送真实提问；主动中断的真实页面验收另见上文「实机验收（2026-12-27）」，下方保留历史提交记录。
 
 ### 实机提交验收（2026-12-25）
 
